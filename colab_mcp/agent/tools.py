@@ -79,6 +79,12 @@ def get_agent_tool_definitions() -> List[Dict[str, Any]]:
                         "default": "T4",
                         "description": "Hardware accelerator.",
                     },
+                    "shape": {
+                        "type": "string",
+                        "enum": ["SHAPE_STANDARD", "SHAPE_HIGHMEM"],
+                        "default": "SHAPE_STANDARD",
+                        "description": "System RAM shape.",
+                    },
                 },
                 "required": ["code"],
             },
@@ -159,11 +165,12 @@ def execute_agent_tool(
         code = args.get("code")
         if not isinstance(code, str):
             raise ValueError("colab_sync_and_run には文字列の 'code' 引数が必要です。")
-        harness.ensure_runtime(accelerator=args.get("accelerator"))
         return harness.sync_and_run(
             code=code,
             upload_files=args.get("upload_files"),
             download_files=args.get("download_files"),
+            accelerator=args.get("accelerator"),
+            shape=args.get("shape"),
         )
 
     if tool_name == "colab_list_hardware_specs":

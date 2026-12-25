@@ -6,11 +6,14 @@ refresh, context-optimized code execution, and safe teardown for AI agents.
 """
 
 import datetime
+import os
 import sys
 import time
+import urllib.error
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from ..config import ColabConfig
 from ..jupyter_proxy import JupyterProxy
 from ..mcp_client import ColabMCPClient, extract_tool_payload
 from .context import ContextOptimizer
@@ -20,6 +23,17 @@ class ColabAgentHarness:
     """High-level management harness designed specifically for autonomous AI agents."""
 
     TOKEN_REFRESH_MARGIN_SECONDS = 300  # Refresh proxy token 5 minutes before expiry
+    UNHEALTHY_STATES = frozenset(
+        {
+            "DELETING",
+            "FAILED",
+            "ERROR",
+            "TERMINATED",
+            "STOPPING",
+            "STOPPED",
+            "STATE_UNSPECIFIED",
+        }
+    )
 
     def __init__(
         self,
@@ -28,17 +42,26 @@ class ColabAgentHarness:
         default_accelerator: str = "T4",
         validate_spec: bool = False,
         quota_project: Optional[str] = None,
+        timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
+        allowed_local_dir: Optional[str] = None,
     ):
         self.client = ColabMCPClient(
-            access_token=access_token, quota_project=quota_project
+            access_token=access_token,
+            timeout=timeout,
+            quota_project=quota_project,
         )
         self.auto_teardown = auto_teardown
         self.default_accelerator = default_accelerator.upper()
         self.validate_spec = validate_spec
+        self.timeout = timeout
+        self.allowed_local_dir: Optional[str] = (
+            os.path.realpath(allowed_local_dir) if allowed_local_dir else None
+        )
 
         self.active_runtime: Optional[str] = None
         self.active_session: Optional[str] = None
         self.runtime_connection: Optional[Dict[str, Any]] = None
+        self._active_runtime_spec: Optional[Tuple[str, str, str]] = None
         self._owns_runtime: bool = False
 
     def __enter__(self):
@@ -89,6 +112,23 @@ class ColabAgentHarness:
             f"for your subscription. Eligible specs: [{available_desc}]"
         )
 
+    def _validate_local_path(self, local_path: str) -> str:
+        """allowed_local_dir 指定時にローカルパスがその配下に収まることを検証する。"""
+        if self.allowed_local_dir is None:
+            return local_path
+        resolved = os.path.realpath(local_path)
+        try:
+            common = os.path.commonpath([self.allowed_local_dir, resolved])
+        except ValueError as e:
+            raise ValueError(
+                f"Local path '{local_path}' is outside allowed_local_dir '{self.allowed_local_dir}'"
+            ) from e
+        if common != self.allowed_local_dir:
+            raise ValueError(
+                f"Local path '{local_path}' is outside allowed_local_dir '{self.allowed_local_dir}'"
+            )
+        return resolved
+
     def ensure_runtime(
         self,
         accelerator: Optional[str] = None,
@@ -99,12 +139,23 @@ class ColabAgentHarness:
         target_acc = (accelerator or self.default_accelerator).upper()
         variant = self._resolve_variant(target_acc)
         normalized_acc = "NONE" if variant == "VARIANT_CPU" else target_acc
+        requested_spec: Tuple[str, str, str] = (variant, normalized_acc, shape)
+
+        if (
+            reuse_existing
+            and self.active_runtime
+            and self._active_runtime_spec == requested_spec
+        ):
+            return self.active_runtime
 
         if reuse_existing:
             runtimes_resp = self.client.list_runtimes()
             payload = extract_tool_payload(runtimes_resp)
             runtimes = payload.get("runtimes", [])
             for rt in runtimes:
+                state = str(rt.get("state") or "").upper()
+                if state in self.UNHEALTHY_STATES:
+                    continue
                 spec = rt.get("runtimeSpec", {})
                 rt_acc = spec.get("accelerator", "").upper()
                 rt_var = spec.get("variant", "")
@@ -114,9 +165,13 @@ class ColabAgentHarness:
                     (variant == "VARIANT_CPU" and rt_var == "VARIANT_CPU")
                     or (rt_var == variant and rt_acc == normalized_acc)
                 ):
-                    self.active_runtime = rt["name"]
+                    rt_name = rt["name"]
+                    # 既に保持中の自己作成ランタイムと一致する場合は所有権フラグを上書きしない
+                    if rt_name != self.active_runtime:
+                        self._owns_runtime = False
+                    self.active_runtime = rt_name
                     self.runtime_connection = rt.get("connectionInfo")
-                    self._owns_runtime = False
+                    self._active_runtime_spec = requested_spec
                     return self.active_runtime
 
         if self.validate_spec:
@@ -136,16 +191,24 @@ class ColabAgentHarness:
         self.runtime_connection = rt_data.get("connectionInfo")
         if not self.active_runtime:
             raise RuntimeError(f"Failed to obtain runtime name from response: {res}")
+        self._active_runtime_spec = requested_spec
         self._owns_runtime = True
         return self.active_runtime
 
     @staticmethod
     def _is_transient_error(err: Exception) -> bool:
         """一時的なサーバー障害・レート制限・タイムアウト等のリトライ対象エラーか判定する。"""
+        if isinstance(err, TimeoutError):
+            return True
+        if isinstance(err, urllib.error.URLError) and not isinstance(
+            err, urllib.error.HTTPError
+        ):
+            return True
         msg = str(err).lower()
         transient_markers = (
             "deadline_exceeded",
             "deadline exceeded",
+            "timed out",
             "unavailable",
             "resource_exhausted",
             "http 429",
@@ -173,7 +236,7 @@ class ColabAgentHarness:
                 sess_name = payload.get("name") or f"{rt}/sessions/{session_id}"
                 self.active_session = sess_name
                 return self.active_session
-            except RuntimeError as e:
+            except (RuntimeError, TimeoutError, urllib.error.URLError) as e:
                 if self._is_transient_error(e) and attempt < max_retries:
                     time.sleep(2 ** (attempt + 1))
                     continue
@@ -186,7 +249,7 @@ class ColabAgentHarness:
         exec_id = str(uuid.uuid4())
         try:
             session = self.ensure_session()
-        except (RuntimeError, ValueError) as e:
+        except (RuntimeError, ValueError, TimeoutError, urllib.error.URLError) as e:
             return {
                 "status": "ERROR",
                 "execution_id": exec_id,
@@ -201,14 +264,14 @@ class ColabAgentHarness:
                     code=code, session=session, execution_id=exec_id
                 )
                 return ContextOptimizer.format_execution_result(raw_res)
-            except RuntimeError as e:
+            except (RuntimeError, TimeoutError, urllib.error.URLError) as e:
                 if self._is_transient_error(e) and attempt < timeout_retries:
                     time.sleep(min(2 ** (attempt + 1), 8))
                     continue  # 同一 execution_id で再接続・再試行する
                 return {
                     "status": "ERROR",
                     "execution_id": exec_id,
-                    "error": {"name": "RuntimeError", "value": str(e), "traceback": []},
+                    "error": {"name": type(e).__name__, "value": str(e), "traceback": []},
                     "output": "",
                     "output_truncated": False,
                 }
@@ -239,6 +302,8 @@ class ColabAgentHarness:
         code: str,
         upload_files: Optional[Dict[str, str]] = None,
         download_files: Optional[Dict[str, str]] = None,
+        accelerator: Optional[str] = None,
+        shape: Optional[str] = None,
     ) -> Dict[str, Any]:
         """End-to-end agent task: upload dependencies, run code, and retrieve outputs.
 
@@ -246,15 +311,33 @@ class ColabAgentHarness:
             code: Python code to run
             upload_files: {local_path: remote_path_in_content}
             download_files: {remote_path_in_content: local_path}
+            accelerator: Optional accelerator override (e.g. T4, L4, A100, NONE)
+            shape: Optional RAM shape override (SHAPE_STANDARD / SHAPE_HIGHMEM)
         """
-        self.ensure_runtime()
-
-        # 1. ストリーミング形式でローカルファイルをアップロード
+        validated_uploads: Dict[str, str] = {}
         if upload_files:
             for local_p, remote_p in upload_files.items():
+                validated_uploads[self._validate_local_path(local_p)] = remote_p
+
+        validated_downloads: Dict[str, str] = {}
+        if download_files:
+            for remote_p, local_p in download_files.items():
+                validated_downloads[remote_p] = self._validate_local_path(local_p)
+
+        if accelerator is not None or shape is not None:
+            self.ensure_runtime(
+                accelerator=accelerator,
+                shape=shape or "SHAPE_STANDARD",
+            )
+        elif not self.active_runtime:
+            self.ensure_runtime()
+
+        # 1. ストリーミング形式でローカルファイルをアップロード
+        if validated_uploads:
+            for local_p, remote_p in validated_uploads.items():
                 self._transfer_with_token_retry(
                     lambda url, tok, lp=local_p, rp=remote_p: JupyterProxy.upload_file_path(
-                        url, tok, lp, rp
+                        url, tok, lp, rp, timeout=self.timeout
                     )
                 )
 
@@ -262,11 +345,11 @@ class ColabAgentHarness:
         exec_result = self.execute(code)
 
         # 3. ストリーミング形式でリモートファイルをダウンロード
-        if download_files:
-            for remote_p, local_p in download_files.items():
+        if validated_downloads:
+            for remote_p, local_p in validated_downloads.items():
                 self._transfer_with_token_retry(
                     lambda url, tok, rp=remote_p, lp=local_p: JupyterProxy.download_file_to_path(
-                        url, tok, rp, lp
+                        url, tok, rp, lp, timeout=self.timeout
                     )
                 )
 
@@ -284,11 +367,12 @@ class ColabAgentHarness:
         runtime_deleted = False
         skipped_unowned_runtime = False
 
-        if self.active_session:
+        sess_name = self.active_session
+        if sess_name is not None:
             last_err: Optional[Exception] = None
             for attempt in range(retries + 1):
                 try:
-                    self.client.delete_session(self.active_session)
+                    self.client.delete_session(sess_name)
                     self.active_session = None
                     session_deleted = True
                     last_err = None
@@ -298,25 +382,28 @@ class ColabAgentHarness:
                     if attempt < retries:
                         time.sleep(0.2)
             if last_err is not None:
-                msg = f"セッション削除に失敗しました ({self.active_session}): {last_err}"
+                msg = f"セッション削除に失敗しました ({sess_name}): {last_err}"
                 sys.stderr.write(f"[ColabAgentHarness] 警告: {msg}\n")
                 sys.stderr.flush()
                 errors.append(msg)
 
-        if self.active_runtime:
+        rt_name = self.active_runtime
+        if rt_name is not None:
             if not (self._owns_runtime or force):
                 # 他タスクと共有している既存ランタイムは誤削除せず参照のみ解除する
                 skipped_unowned_runtime = True
                 self.active_runtime = None
                 self.runtime_connection = None
+                self._active_runtime_spec = None
                 self._owns_runtime = False
             else:
                 last_err = None
                 for attempt in range(retries + 1):
                     try:
-                        self.client.delete_runtime(self.active_runtime, allow_missing=True)
+                        self.client.delete_runtime(rt_name, allow_missing=True)
                         self.active_runtime = None
                         self.runtime_connection = None
+                        self._active_runtime_spec = None
                         self._owns_runtime = False
                         runtime_deleted = True
                         last_err = None
@@ -328,7 +415,7 @@ class ColabAgentHarness:
                 if last_err is not None:
                     msg = (
                         f"ランタイムの削除に失敗しました（課金継続の恐れあり） "
-                        f"({self.active_runtime}): {last_err}"
+                        f"({rt_name}): {last_err}"
                     )
                     sys.stderr.write(f"[ColabAgentHarness] 警告: {msg}\n")
                     sys.stderr.flush()

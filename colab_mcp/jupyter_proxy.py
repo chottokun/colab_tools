@@ -11,6 +11,7 @@ Complies with Colab Jupyter Contents API rules:
 import base64
 import json
 import os
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -268,17 +269,32 @@ class JupyterProxy:
         req = cls._build_download_request(
             runtime_url, proxy_token, remote_path, byte_range=byte_range
         )
+        parent = os.path.dirname(os.path.abspath(local_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         total_bytes = 0
+        tmp_path: Optional[str] = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-                with open(local_path, "wb") as f:
+                with tempfile.NamedTemporaryFile(
+                    dir=parent or ".", prefix=".colab_dl_", delete=False
+                ) as tmp_file:
+                    tmp_path = tmp_file.name
                     while True:
                         buf = resp.read(chunk_size)
                         if not buf:
                             break
-                        f.write(buf)
+                        tmp_file.write(buf)
                         total_bytes += len(buf)
+            os.replace(tmp_path, local_path)
+            tmp_path = None
             return total_bytes
         except urllib.error.HTTPError as e:
             err = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"File download failed [HTTP {e.code}]: {err}") from e
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass

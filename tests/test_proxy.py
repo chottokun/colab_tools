@@ -167,6 +167,52 @@ class TestMCPProxy(unittest.TestCase):
         self.assertEqual(parsed["error"]["code"], -32700)
         self.assertIsNone(parsed["id"])
 
+    @patch("urllib.request.urlopen")
+    def test_http_error_returns_jsonrpc_server_error_code(self, mock_urlopen):
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://colaboratory.googleapis.com/mcp",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b"quota denied"),
+        )
+        res = forward_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "get_subscription"},
+            },
+            token="valid-tok",
+        )
+        self.assertEqual(res["error"]["code"], -32000)
+        self.assertEqual(res["error"]["data"]["http_status"], 403)
+        self.assertIn("quota denied", res["error"]["message"])
+
+    @patch("urllib.request.urlopen")
+    def test_endpoint_env_override(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.headers = {"Content-Type": "application/json"}
+        mock_resp.read.return_value = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {}}
+        ).encode("utf-8")
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        with (
+            patch.object(ColabConfig, "load_env", return_value=None),
+            patch.dict(
+                "os.environ",
+                {"COLAB_MCP_ENDPOINT": "https://override.example.com/mcp"},
+                clear=False,
+            ),
+        ):
+            forward_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                session_state={},
+            )
+        sent_req = mock_urlopen.call_args[0][0]
+        self.assertEqual(sent_req.full_url, "https://override.example.com/mcp")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ import json
 import unittest
 import urllib.error
 import urllib.request
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from colab_mcp.mcp_client import ColabMCPClient
 

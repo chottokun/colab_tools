@@ -5,11 +5,10 @@ Endpoint: https://colaboratory.googleapis.com/mcp
 """
 
 import json
-import urllib.error
-import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional
 
+from ._http import request_with_auth_retry
 from .config import ColabConfig
 
 
@@ -126,7 +125,7 @@ class ColabMCPClient:
         self.access_token = (
             access_token if self._explicit_token else ColabConfig.get_token()
         )
-        self.endpoint = endpoint or ColabConfig.DEFAULT_MCP_ENDPOINT
+        self.endpoint = endpoint or ColabConfig.get_mcp_endpoint()
         self.timeout = timeout
         # Google Cloud クオータプロジェクト（x-goog-user-project ヘッダ用）を解決
         self.quota_project = (
@@ -164,40 +163,24 @@ class ColabMCPClient:
                 "arguments": arguments or {},
             },
         }
-        data = json.dumps(payload).encode("utf-8")
-
-        for attempt in range(2):
-            headers = {
+        raw_bytes, resp_headers = request_with_auth_retry(
+            self.endpoint,
+            method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/event-stream",
-                "Authorization": f"Bearer {token}",
-            }
-            # ADC 認証等で必須となるクオータプロジェクトヘッダを付与
-            if self.quota_project:
-                headers["x-goog-user-project"] = self.quota_project
-
-            req = urllib.request.Request(
-                self.endpoint, data=data, headers=headers, method="POST"
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
-                    raw_body = resp.read().decode("utf-8")
-                    ctype = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
-                    return parse_mcp_http_response(raw_body, ctype)
-            except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 0 and not self._explicit_token:
-                    new_token = self._resolve_token(force_refresh=True)
-                    if new_token:
-                        token = new_token
-                        continue
-                error_content = e.read().decode("utf-8", errors="replace")
-                hint = ColabConfig.api_error_hint(error_content, self.quota_project)
-                raise RuntimeError(
-                    f"Colab MCP call failed [HTTP {e.code}]: {error_content}"
-                    + (f"\n{hint}" if hint else "")
-                ) from e
-
-        raise RuntimeError("Colab MCP call failed after token refresh retry.")
+            },
+            token=token,
+            token_resolver=self._resolve_token,
+            allow_401_retry=not self._explicit_token,
+            quota_project=self.quota_project,
+            timeout=self.timeout,
+            error_prefix="Colab MCP call failed",
+        )
+        raw_body = raw_bytes.decode("utf-8")
+        ctype = resp_headers.get("Content-Type", "") if resp_headers else ""
+        return parse_mcp_http_response(raw_body, ctype)
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Lists available MCP tools and their schemas from the server."""
@@ -207,25 +190,25 @@ class ColabMCPClient:
             "id": str(uuid.uuid4()),
             "method": "tools/list",
         }
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
         # tools/list は認証不要のため、明示的にトークン指定がある場合のみ付与する
-        if self._explicit_token and self.access_token:
-            headers["Authorization"] = f"Bearer {self.access_token}"
-
-        req = urllib.request.Request(
+        auth_token = self.access_token if (self._explicit_token and self.access_token) else None
+        raw_bytes, resp_headers = request_with_auth_retry(
             self.endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
             method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            token=auth_token,
+            quota_project=self.quota_project,
+            timeout=self.timeout,
+            error_prefix="Colab MCP tools/list failed",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
-            raw_body = resp.read().decode("utf-8")
-            ctype = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
-            data = parse_mcp_http_response(raw_body, ctype)
-            return data.get("result", {}).get("tools", [])
+        raw_body = raw_bytes.decode("utf-8")
+        ctype = resp_headers.get("Content-Type", "") if resp_headers else ""
+        data = parse_mcp_http_response(raw_body, ctype)
+        return data.get("result", {}).get("tools", [])
 
     # High-level tool methods aligned with official colaboratory.googleapis.com/mcp schemas
 

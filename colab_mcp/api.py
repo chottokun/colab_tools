@@ -5,12 +5,11 @@ Endpoint: https://colaboratory.googleapis.com/v1beta
 
 import json
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from typing import Any, Dict, Optional
 
+from ._http import request_with_auth_retry
 from .config import ColabConfig
 
 
@@ -69,39 +68,24 @@ class ColabRESTClient:
             if filtered:
                 url = f"{url}?{urllib.parse.urlencode(filtered)}"
 
-        ColabConfig.validate_url(url)
-
         encoded_data = json.dumps(data).encode("utf-8") if data is not None else None
-        for attempt in range(2):
-            headers = {
+        raw_body, _ = request_with_auth_retry(
+            url,
+            method=method,
+            data=encoded_data,
+            headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-            }
-            # ADC 認証等で必須となるクオータプロジェクトヘッダを付与
-            if self.quota_project:
-                headers["x-goog-user-project"] = self.quota_project
-            req = urllib.request.Request(
-                url, data=encoded_data, headers=headers, method=method
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
-                    body = resp.read().decode("utf-8")
-                    return json.loads(body) if body else {}
-            except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 0 and not self._explicit_token:
-                    new_token = self._resolve_token(force_refresh=True)
-                    if new_token:
-                        token = new_token
-                        continue
-                err = e.read().decode("utf-8", errors="replace")
-                hint = ColabConfig.api_error_hint(err, self.quota_project)
-                raise RuntimeError(
-                    f"Colab REST API request failed [HTTP {e.code}]: {err}"
-                    + (f"\n{hint}" if hint else "")
-                ) from e
-
-        raise RuntimeError("Colab REST API request failed after token refresh retry.")
+            },
+            token=token,
+            token_resolver=self._resolve_token,
+            allow_401_retry=not self._explicit_token,
+            quota_project=self.quota_project,
+            timeout=self.timeout,
+            error_prefix="Colab REST API request failed",
+        )
+        body = raw_body.decode("utf-8")
+        return json.loads(body) if body else {}
 
     def list_operations(self) -> Dict[str, Any]:
         """Long-Running Operation 一覧を取得する（GET /v1/operations）。"""

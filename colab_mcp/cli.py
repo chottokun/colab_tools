@@ -19,18 +19,16 @@ Usage:
 
 import argparse
 import json
-import os
 import sys
 
 from .config import ColabConfig
-from .mcp_client import ColabMCPClient
 from .jupyter_proxy import JupyterProxy
+from .mcp_client import ColabMCPClient
 from .mcp_proxy import run_proxy
 
 
-def get_client() -> ColabMCPClient:
-    token = ColabConfig.get_token()
-    if not token:
+def get_client(timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT) -> ColabMCPClient:
+    if not ColabConfig.get_token():
         sys.stderr.write(
             "Error: COLAB_API_TOKEN is not set and gcloud ADC is unavailable.\n"
             "Configure via one of the following:\n"
@@ -39,7 +37,7 @@ def get_client() -> ColabMCPClient:
             "  3. Save COLAB_API_TOKEN=... in ~/.env.colab\n"
         )
         sys.exit(1)
-    return ColabMCPClient(access_token=token)
+    return ColabMCPClient(timeout=timeout)
 
 
 def _print_json(data, show_secrets: bool = False) -> None:
@@ -62,18 +60,23 @@ def cmd_check(args):
         print("  export COLAB_API_TOKEN=$(gcloud auth application-default print-access-token)")
 
 
+def _resolve_timeout(args) -> int:
+    val = getattr(args, "timeout", ColabConfig.DEFAULT_HTTP_TIMEOUT)
+    return val if isinstance(val, int) and not isinstance(val, bool) else ColabConfig.DEFAULT_HTTP_TIMEOUT
+
+
 def cmd_subscription(args):
     """Retrieves subscription tier."""
     client = get_client()
     res = client.get_subscription()
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_specs(args):
     """Lists available runtime specs."""
     client = get_client()
     res = client.list_runtime_specs()
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_runtimes_list(args):
@@ -110,7 +113,10 @@ def cmd_runtimes_create(args):
         "accelerator": accelerator,
         "shape": shape
     }
-    print(f"Provisioning Colab runtime ({variant}, {accelerator}, {shape})...")
+    print(
+        f"Provisioning Colab runtime ({variant}, {accelerator}, {shape})...",
+        file=sys.stderr,
+    )
     res = client.create_runtime(spec=spec, runtime_id=args.id)
     _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
@@ -120,7 +126,7 @@ def cmd_runtimes_delete(args):
     client = get_client()
     name = args.name if args.name.startswith("runtimes/") else f"runtimes/{args.name}"
     res = client.delete_runtime(name, allow_missing=True)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_sessions_create(args):
@@ -128,7 +134,7 @@ def cmd_sessions_create(args):
     client = get_client()
     runtime = args.runtime if args.runtime.startswith("runtimes/") else f"runtimes/{args.runtime}"
     res = client.create_session(runtime, session_id=args.id)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_sessions_list(args):
@@ -136,7 +142,7 @@ def cmd_sessions_list(args):
     client = get_client()
     runtime = args.runtime if args.runtime.startswith("runtimes/") else f"runtimes/{args.runtime}"
     res = client.list_sessions(runtime)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_sessions_delete(args):
@@ -144,12 +150,17 @@ def cmd_sessions_delete(args):
     client = get_client()
     name = args.name if args.name.startswith("runtimes/") else f"runtimes/{args.name}"
     res = client.delete_session(name)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_exec(args):
     """Executes Python code on Colab."""
-    client = get_client()
+    timeout = _resolve_timeout(args)
+    client = (
+        get_client()
+        if timeout == ColabConfig.DEFAULT_HTTP_TIMEOUT
+        else get_client(timeout=timeout)
+    )
     code = ""
     if args.code:
         code = args.code
@@ -168,7 +179,7 @@ def cmd_exec(args):
         runtime = f"runtimes/{runtime}"
 
     res = client.execute_code(code=code, session=session, runtime=runtime)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def _resolve_runtime_connection(client: ColabMCPClient, runtime_name: str):
@@ -194,8 +205,8 @@ def cmd_files_upload(args):
     url, token = _resolve_runtime_connection(client, args.runtime)
 
     res = JupyterProxy.upload_file_path(url, token, args.local_path, args.remote_path)
-    print(f"Uploaded {args.local_path} -> {args.remote_path}")
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(f"Uploaded {args.local_path} -> {args.remote_path}", file=sys.stderr)
+    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
 
 
 def cmd_files_download(args):
@@ -204,7 +215,18 @@ def cmd_files_download(args):
     url, token = _resolve_runtime_connection(client, args.runtime)
 
     size = JupyterProxy.download_file_to_path(url, token, args.remote_path, args.local_path)
-    print(f"Downloaded {args.remote_path} -> {args.local_path} ({size} bytes)")
+    print(
+        f"Downloaded {args.remote_path} -> {args.local_path} ({size} bytes)",
+        file=sys.stderr,
+    )
+    _print_json(
+        {
+            "remote_path": args.remote_path,
+            "local_path": args.local_path,
+            "bytes": size,
+        },
+        show_secrets=False,
+    )
 
 
 def cmd_agent_run(args):
@@ -229,11 +251,13 @@ def cmd_agent_run(args):
     else:
         accelerator = "T4"
     shape = f"SHAPE_{args.shape.upper()}" if getattr(args, "shape", None) else "SHAPE_STANDARD"
+    timeout = _resolve_timeout(args)
 
     with ColabAgentHarness(
         auto_teardown=args.teardown,
         default_accelerator=accelerator,
         validate_spec=getattr(args, "validate_spec", False),
+        timeout=timeout,
     ) as harness:
         harness.ensure_runtime(accelerator=accelerator, shape=shape)
         res = harness.execute(code)
@@ -242,7 +266,11 @@ def cmd_agent_run(args):
 
 def cmd_agent_tools(args):
     """Outputs LLM tool calling schema."""
-    from .agent.tools import to_openai_tools, to_anthropic_tools, get_agent_tool_definitions
+    from .agent.tools import (
+        get_agent_tool_definitions,
+        to_anthropic_tools,
+        to_openai_tools,
+    )
     fmt = (args.format or "openai").lower()
     if fmt == "openai":
         tools = to_openai_tools()
@@ -250,7 +278,7 @@ def cmd_agent_tools(args):
         tools = to_anthropic_tools()
     else:
         tools = get_agent_tool_definitions()
-    print(json.dumps(tools, indent=2, ensure_ascii=False))
+    _print_json(tools, show_secrets=False)
 
 
 def cmd_proxy(args):
@@ -291,8 +319,9 @@ def main():
     rt_get.set_defaults(func=cmd_runtimes_get)
 
     rt_create = rt_sub.add_parser("create", help="Create a runtime")
-    rt_create.add_argument("--gpu", help="GPU accelerator (e.g. T4, A100, H100)")
-    rt_create.add_argument("--tpu", help="TPU accelerator (e.g. V5E1, V6E1)")
+    rt_hw = rt_create.add_mutually_exclusive_group()
+    rt_hw.add_argument("--gpu", help="GPU accelerator (e.g. T4, A100, H100)")
+    rt_hw.add_argument("--tpu", help="TPU accelerator (e.g. V5E1, V6E1)")
     rt_create.add_argument("--shape", choices=["standard", "highmem"], default="standard", help="Memory shape")
     rt_create.add_argument("--id", help="Optional custom runtime ID")
     rt_create.add_argument("--show-secrets", action="store_true", help="接続トークン等の機密値をマスクせず表示する")
@@ -327,6 +356,12 @@ def main():
     exec_source = p_exec.add_mutually_exclusive_group(required=True)
     exec_source.add_argument("-c", "--code", help="Python code string to execute")
     exec_source.add_argument("-f", "--file", help="Python script file to execute")
+    p_exec.add_argument(
+        "--timeout",
+        type=int,
+        default=ColabConfig.DEFAULT_HTTP_TIMEOUT,
+        help="HTTP timeout in seconds (default: 120)",
+    )
     p_exec.set_defaults(func=cmd_exec)
 
     # files
@@ -356,12 +391,19 @@ def main():
     ag_run = agent_sub.add_parser("run", help="Run autonomous agent job on Colab")
     ag_run.add_argument("-c", "--code", help="Python code to run")
     ag_run.add_argument("-f", "--file", help="Python script file")
-    ag_run.add_argument("--cpu", action="store_true", help="CPU 専用ランタイムを使用する")
-    ag_run.add_argument("--gpu", default=None, help="Target GPU accelerator (T4, L4, G4, A100, H100; 既定は T4)")
-    ag_run.add_argument("--tpu", help="Target TPU accelerator (e.g. V5E1, V6E1)")
+    ag_hw = ag_run.add_mutually_exclusive_group()
+    ag_hw.add_argument("--cpu", action="store_true", help="CPU 専用ランタイムを使用する")
+    ag_hw.add_argument("--gpu", default=None, help="Target GPU accelerator (T4, L4, G4, A100, H100; 既定は T4)")
+    ag_hw.add_argument("--tpu", help="Target TPU accelerator (e.g. V5E1, V6E1)")
     ag_run.add_argument("--shape", choices=["standard", "highmem"], default="standard", help="Memory shape")
     ag_run.add_argument("--validate-spec", action="store_true", help="Pre-check eligibility via list_runtime_specs")
     ag_run.add_argument("--teardown", action="store_true", help="Auto-teardown runtime after execution")
+    ag_run.add_argument(
+        "--timeout",
+        type=int,
+        default=ColabConfig.DEFAULT_HTTP_TIMEOUT,
+        help="HTTP timeout in seconds (default: 120)",
+    )
     ag_run.set_defaults(func=cmd_agent_run)
 
     ag_tools = agent_sub.add_parser("tools", help="Export LLM tool schemas")

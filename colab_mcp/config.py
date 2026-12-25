@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess  # nosec B404
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,7 +28,9 @@ class ColabConfig:
     LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
     TOKEN_EXPIRY_MARGIN_SECONDS = 120
 
-    # ADC 自動リフレッシュトークン用インメモリキャッシュ
+    # スレッドセーフ制御および ADC 自動リフレッシュトークン用インメモリキャッシュ
+    _lock = threading.RLock()
+    _env_loaded: bool = False
     _cached_token: Optional[str] = None
     _cached_token_expiry: float = 0.0
     _cached_auth_source: str = "none"
@@ -44,11 +47,20 @@ class ColabConfig:
     @classmethod
     def clear_token_cache(cls, clear_invalidated_env: bool = True) -> None:
         """インメモリに保持している認証トークンキャッシュを初期化する。"""
-        cls._cached_token = None
-        cls._cached_token_expiry = 0.0
-        cls._cached_auth_source = "none"
-        if clear_invalidated_env:
-            cls._invalidated_env_values.clear()
+        with cls._lock:
+            cls._cached_token = None
+            cls._cached_token_expiry = 0.0
+            cls._cached_auth_source = "none"
+            if clear_invalidated_env:
+                cls._invalidated_env_values.clear()
+                cls._env_loaded = False
+
+    @classmethod
+    def get_mcp_endpoint(cls) -> str:
+        """MCP エンドポイント URL を解決する（COLAB_MCP_ENDPOINT で上書き可能）。"""
+        cls.load_env()
+        override = (os.environ.get("COLAB_MCP_ENDPOINT") or "").strip()
+        return override or cls.DEFAULT_MCP_ENDPOINT
 
     @classmethod
     def validate_url(cls, url: str) -> None:
@@ -102,10 +114,16 @@ class ColabConfig:
                     cls.redact_secrets(parsed), indent=2, ensure_ascii=False
                 )
         keys = "|".join(sorted(cls.SENSITIVE_KEYS))
-        return re.sub(
+        result = re.sub(
             rf'("{keys}"\s*:\s*")[^"]*(")',
             rf"\1{cls.REDACTED_VALUE}\2",
             text,
+            flags=re.IGNORECASE,
+        )
+        return re.sub(
+            r"(Bearer\s+)[^\s\"',}]+",
+            rf"\1{cls.REDACTED_VALUE}",
+            result,
             flags=re.IGNORECASE,
         )
 
@@ -114,35 +132,47 @@ class ColabConfig:
         cls,
         env_path: Optional[str] = None,
         allow_cwd_dotenv: Optional[bool] = None,
+        force: bool = False,
     ) -> Optional[str]:
         """.env または .env.colab から環境変数を読み込む（見つからない場合は None）。"""
-        if allow_cwd_dotenv is None:
-            allow_cwd_dotenv = os.environ.get(
-                "COLAB_IGNORE_CWD_DOTENV", ""
-            ).strip().lower() not in ("1", "true", "yes")
+        is_default_call = env_path is None and allow_cwd_dotenv is None
+        with cls._lock:
+            if is_default_call and not force and cls._env_loaded:
+                return None
 
-        candidates = [env_path]
-        if allow_cwd_dotenv:
-            candidates.extend(
-                [
-                    os.path.join(os.getcwd(), ".env"),
-                    os.path.join(os.getcwd(), ".env.colab"),
-                ]
-            )
-        candidates.append(os.path.expanduser("~/.env.colab"))
+            resolved_allow_cwd = allow_cwd_dotenv
+            if resolved_allow_cwd is None:
+                resolved_allow_cwd = os.environ.get(
+                    "COLAB_IGNORE_CWD_DOTENV", ""
+                ).strip().lower() not in ("1", "true", "yes")
 
-        for path in candidates:
-            if path and os.path.isfile(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            k, v = line.split("=", 1)
-                            os.environ.setdefault(
-                                k.strip(), v.strip().strip('"').strip("'")
-                            )
-                return path
-        return None
+            candidates = [env_path]
+            if resolved_allow_cwd:
+                candidates.extend(
+                    [
+                        os.path.join(os.getcwd(), ".env"),
+                        os.path.join(os.getcwd(), ".env.colab"),
+                    ]
+                )
+            candidates.append(os.path.expanduser("~/.env.colab"))
+
+            loaded_path: Optional[str] = None
+            for path in candidates:
+                if path and os.path.isfile(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line and not line.startswith("#") and "=" in line:
+                                k, v = line.split("=", 1)
+                                os.environ.setdefault(
+                                    k.strip(), v.strip().strip('"').strip("'")
+                                )
+                    loaded_path = path
+                    break
+
+            if is_default_call:
+                cls._env_loaded = True
+            return loaded_path
 
     @classmethod
     def _get_gcloud_adc_token(cls, timeout: int = 15) -> Optional[str]:
@@ -291,41 +321,42 @@ class ColabConfig:
     ) -> Tuple[Optional[str], str]:
         """アクセストークンを解決し、(トークン, 取得元) のタプルを返す。"""
         cls.load_env()
-        if force_refresh:
-            # 失効した環境変数トークンが再選択されないよう無効化リストへ登録して ADC へ切り替える
-            env_token, _ = cls._get_env_token()
-            if env_token:
-                cls._invalidated_env_values.add(env_token)
-            cls.clear_token_cache(clear_invalidated_env=False)
-        else:
-            env_token, env_source = cls._get_env_token()
-            if env_token:
-                return env_token, env_source
+        with cls._lock:
+            if force_refresh:
+                # 失効した環境変数トークンが再選択されないよう無効化リストへ登録して ADC へ切り替える
+                env_token, _ = cls._get_env_token()
+                if env_token:
+                    cls._invalidated_env_values.add(env_token)
+                cls.clear_token_cache(clear_invalidated_env=False)
+            else:
+                env_token, env_source = cls._get_env_token()
+                if env_token:
+                    return env_token, env_source
 
-        if use_gcloud_fallback:
-            now = time.time()
-            if (
-                cls._cached_token
-                and now < cls._cached_token_expiry - cls.TOKEN_EXPIRY_MARGIN_SECONDS
-            ):
-                return cls._cached_token, cls._cached_auth_source
+            if use_gcloud_fallback:
+                now = time.time()
+                if (
+                    cls._cached_token
+                    and now < cls._cached_token_expiry - cls.TOKEN_EXPIRY_MARGIN_SECONDS
+                ):
+                    return cls._cached_token, cls._cached_auth_source
 
-            adc_token = cls._get_gcloud_adc_token()
-            if adc_token:
-                cls._cached_token = adc_token
-                cls._cached_token_expiry = time.time() + 3000
-                cls._cached_auth_source = "gcloud:adc"
-                return adc_token, "gcloud:adc"
+                adc_token = cls._get_gcloud_adc_token()
+                if adc_token:
+                    cls._cached_token = adc_token
+                    cls._cached_token_expiry = time.time() + 3000
+                    cls._cached_auth_source = "gcloud:adc"
+                    return adc_token, "gcloud:adc"
 
-            # gcloud CLI がないヘッドレス環境向けに ADC JSON から直接リフレッシュする
-            adc_json_token, expiry = cls._refresh_adc_json_token()
-            if adc_json_token:
-                cls._cached_token = adc_json_token
-                cls._cached_token_expiry = expiry or (time.time() + 3000)
-                cls._cached_auth_source = "adc:json"
-                return adc_json_token, "adc:json"
+                # gcloud CLI がないヘッドレス環境向けに ADC JSON から直接リフレッシュする
+                adc_json_token, expiry = cls._refresh_adc_json_token()
+                if adc_json_token:
+                    cls._cached_token = adc_json_token
+                    cls._cached_token_expiry = expiry or (time.time() + 3000)
+                    cls._cached_auth_source = "adc:json"
+                    return adc_json_token, "adc:json"
 
-        return None, "none"
+            return None, "none"
 
     @classmethod
     def get_token(

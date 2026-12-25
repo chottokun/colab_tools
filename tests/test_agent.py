@@ -1,12 +1,20 @@
 """Unit tests for Colab Agent Harness, ContextOptimizer, and Tool Schemas."""
 
 import datetime
+import os
+import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from colab_mcp.agent.context import ContextOptimizer
 from colab_mcp.agent.runner import ColabAgentHarness
-from colab_mcp.agent.tools import execute_agent_tool, to_anthropic_tools, to_openai_tools
+from colab_mcp.agent.tools import (
+    execute_agent_tool,
+    get_agent_tool_definitions,
+    to_anthropic_tools,
+    to_openai_tools,
+)
 from colab_mcp.config import ColabConfig
 
 
@@ -368,6 +376,195 @@ class TestColabAgent(unittest.TestCase):
         sid_1 = mock_create_sess.call_args_list[0].kwargs["session_id"]
         sid_2 = mock_create_sess.call_args_list[1].kwargs["session_id"]
         self.assertEqual(sid_1, sid_2)
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.delete_runtime")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    def test_harness_ensure_runtime_preserves_ownership_on_second_call(
+        self, mock_list, mock_create, mock_del_rt
+    ):
+        mock_list.return_value = {
+            "result": {
+                "structuredContent": {
+                    "runtimes": [
+                        {
+                            "name": "runtimes/owned-t4",
+                            "state": "RUNNING",
+                            "runtimeSpec": {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": "T4",
+                                "shape": "SHAPE_STANDARD",
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+        mock_create.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/owned-t4"}}
+        }
+        with ColabAgentHarness(access_token="fake-token", auto_teardown=True) as harness:
+            # 1回目は一覧にいない想定で新規作成
+            mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+            rt1 = harness.ensure_runtime(accelerator="T4")
+            self.assertEqual(rt1, "runtimes/owned-t4")
+            self.assertTrue(harness._owns_runtime)
+
+            # 2回目は一覧に自分が載っていても list_runtimes 自体をスキップし所有権を保持する
+            mock_list.return_value = {
+                "result": {
+                    "structuredContent": {
+                        "runtimes": [
+                            {
+                                "name": "runtimes/owned-t4",
+                                "runtimeSpec": {
+                                    "variant": "VARIANT_GPU",
+                                    "accelerator": "T4",
+                                    "shape": "SHAPE_STANDARD",
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+            rt2 = harness.ensure_runtime(accelerator="T4")
+            self.assertEqual(rt2, "runtimes/owned-t4")
+            self.assertTrue(harness._owns_runtime)
+            self.assertEqual(mock_list.call_count, 1)
+
+        mock_del_rt.assert_called_once_with("runtimes/owned-t4", allow_missing=True)
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    def test_harness_ensure_runtime_skips_unhealthy_states(self, mock_list, mock_create):
+        mock_list.return_value = {
+            "result": {
+                "structuredContent": {
+                    "runtimes": [
+                        {
+                            "name": "runtimes/deleting-t4",
+                            "state": "DELETING",
+                            "runtimeSpec": {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": "T4",
+                                "shape": "SHAPE_STANDARD",
+                            },
+                        },
+                        {
+                            "name": "runtimes/failed-t4",
+                            "state": "FAILED",
+                            "runtimeSpec": {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": "T4",
+                                "shape": "SHAPE_STANDARD",
+                            },
+                        },
+                    ]
+                }
+            }
+        }
+        mock_create.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/fresh-t4"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        rt = harness.ensure_runtime(accelerator="T4", reuse_existing=True)
+        self.assertEqual(rt, "runtimes/fresh-t4")
+        self.assertTrue(harness._owns_runtime)
+        mock_create.assert_called_once()
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    def test_sync_and_run_preserves_accelerator_and_shape(
+        self, mock_list, mock_create_rt, mock_create_sess, mock_exec
+    ):
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_create_rt.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/a100-hm"}}
+        }
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/a100-hm/sessions/s-1"}}
+        }
+        mock_exec.return_value = {
+            "result": {"structuredContent": {"stdout": "done\n", "stderr": ""}}
+        }
+
+        harness = ColabAgentHarness(access_token="fake-token", default_accelerator="T4")
+        res = execute_agent_tool(
+            harness,
+            "colab_sync_and_run",
+            {"code": "print('hi')", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
+        )
+        self.assertEqual(res["status"], "SUCCESS")
+        mock_create_rt.assert_called_once()
+        sent_spec = mock_create_rt.call_args.kwargs["spec"]
+        self.assertEqual(sent_spec["accelerator"], "A100")
+        self.assertEqual(sent_spec["shape"], "SHAPE_HIGHMEM")
+
+        # ツールスキーマにも shape が定義されていることを確認
+        sync_def = next(
+            t for t in get_agent_tool_definitions() if t["name"] == "colab_sync_and_run"
+        )
+        self.assertIn("shape", sync_def["parameters"]["properties"])
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_harness_retries_timeout_and_url_errors(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.side_effect = [
+            urllib.error.URLError("temporary dns failure"),
+            {"result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}},
+        ]
+        mock_exec.side_effect = [
+            TimeoutError("read timed out"),
+            {"result": {"structuredContent": {"stdout": "ok\n", "stderr": ""}}},
+        ]
+
+        harness = ColabAgentHarness(access_token="fake-token", timeout=30)
+        harness.active_runtime = "runtimes/rt-1"
+        self.assertEqual(harness.client.timeout, 30)
+        res = harness.execute("print('ok')", timeout_retries=2)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(mock_create_sess.call_count, 2)
+        self.assertEqual(
+            mock_exec.call_args_list[0].kwargs["execution_id"],
+            mock_exec.call_args_list[1].kwargs["execution_id"],
+        )
+
+        # リトライ枯渇時は例外を投げずエラー辞書を返す
+        mock_exec.side_effect = TimeoutError("still timed out")
+        res_fail = harness.execute("print('fail')", timeout_retries=1)
+        self.assertEqual(res_fail["status"], "ERROR")
+        self.assertEqual(res_fail["error"]["name"], "TimeoutError")
+
+    def test_harness_allowed_local_dir_sandbox(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            allowed = os.path.join(tmpdir, "work")
+            outside = os.path.join(tmpdir, "secret.txt")
+            os.makedirs(allowed)
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("secret")
+            inside = os.path.join(allowed, "data.txt")
+            with open(inside, "w", encoding="utf-8") as f:
+                f.write("ok")
+            link = os.path.join(allowed, "escape_link")
+            os.symlink(outside, link)
+
+            harness = ColabAgentHarness(
+                access_token="fake-token", allowed_local_dir=allowed
+            )
+            self.assertEqual(harness._validate_local_path(inside), os.path.realpath(inside))
+            with self.assertRaises(ValueError):
+                harness.sync_and_run(
+                    "pass", upload_files={os.path.join(allowed, "..", "secret.txt"): "content/s"}
+                )
+            with self.assertRaises(ValueError):
+                harness.sync_and_run("pass", upload_files={link: "content/s"})
+            with self.assertRaises(ValueError):
+                harness.sync_and_run("pass", download_files={"content/x": outside})
 
 
 if __name__ == "__main__":

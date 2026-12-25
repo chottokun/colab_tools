@@ -555,6 +555,113 @@ class TestColabClients(unittest.TestCase):
                 ],
             )
 
+    def test_config_redact_bearer_token(self):
+        raw = "Authorization failed with Bearer ya29.secret-token-12345 in header"
+        masked = ColabConfig.redact_secrets(raw)
+        self.assertNotIn("ya29.secret-token-12345", masked)
+        self.assertIn(f"Bearer {ColabConfig.REDACTED_VALUE}", masked)
+
+    def test_config_get_mcp_endpoint_override(self):
+        with (
+            patch.object(ColabConfig, "load_env", return_value=None),
+            patch.dict(
+                os.environ,
+                {"COLAB_MCP_ENDPOINT": "https://custom-mcp.example.com/mcp"},
+                clear=False,
+            ),
+        ):
+            self.assertEqual(
+                ColabConfig.get_mcp_endpoint(),
+                "https://custom-mcp.example.com/mcp",
+            )
+            client = ColabMCPClient(access_token="fake-token")
+            self.assertEqual(client.endpoint, "https://custom-mcp.example.com/mcp")
+
+    @patch("urllib.request.urlopen")
+    def test_jupyter_proxy_download_creates_parents_and_cleans_up_on_error(
+        self, mock_urlopen
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            nested_path = os.path.join(tmpdir, "a", "b", "out.bin")
+            ok_resp = MagicMock()
+            ok_resp.read.side_effect = [b"hello ", b"world", b""]
+            ok_ctx = MagicMock()
+            ok_ctx.__enter__.return_value = ok_resp
+            mock_urlopen.return_value = ok_ctx
+
+            written = JupyterProxy.download_file_to_path(
+                "https://rt.colab.dev", "tok", "content/out.bin", nested_path
+            )
+            self.assertEqual(written, 11)
+            with open(nested_path, "rb") as f:
+                self.assertEqual(f.read(), b"hello world")
+
+            # 通信途中エラー時に破損ファイルを残さず、既存ファイルも壊さない
+            fail_target = os.path.join(tmpdir, "c", "partial.bin")
+            fail_resp = MagicMock()
+            fail_resp.read.side_effect = [b"part", TimeoutError("read timed out")]
+            fail_ctx = MagicMock()
+            fail_ctx.__enter__.return_value = fail_resp
+            mock_urlopen.return_value = fail_ctx
+
+            with self.assertRaises(TimeoutError):
+                JupyterProxy.download_file_to_path(
+                    "https://rt.colab.dev", "tok", "content/partial.bin", fail_target
+                )
+            self.assertFalse(os.path.exists(fail_target))
+            # 一時ファイルも残っていないこと
+            self.assertEqual(os.listdir(os.path.dirname(fail_target)), [])
+
+    @patch("urllib.request.urlopen")
+    def test_mcp_client_list_tools_raises_runtime_error_on_http_error(
+        self, mock_urlopen
+    ):
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://colaboratory.googleapis.com/mcp",
+            500,
+            "Internal Server Error",
+            {},
+            io.BytesIO(b"boom"),
+        )
+        client = ColabMCPClient(access_token="fake-token")
+        with self.assertRaises(RuntimeError) as ctx:
+            client.list_tools()
+        self.assertIn("HTTP 500", str(ctx.exception))
+
+    def test_config_get_token_with_source_thread_safety(self):
+        import threading
+
+        results = []
+        errors = []
+
+        def fake_adc():
+            return "thread-safe-adc-tok"
+
+        def worker():
+            try:
+                results.append(ColabConfig.get_token_with_source())
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        ColabConfig.clear_token_cache()
+        with (
+            patch.object(ColabConfig, "load_env", return_value=None),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                ColabConfig, "_get_gcloud_adc_token", side_effect=fake_adc
+            ) as mock_adc,
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(tok == "thread-safe-adc-tok" for tok, _ in results))
+        self.assertEqual(mock_adc.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

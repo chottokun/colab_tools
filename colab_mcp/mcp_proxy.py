@@ -6,10 +6,9 @@ over standard I/O (stdin/stdout) to Google's hosted Colab MCP endpoint.
 
 import json
 import sys
-import urllib.error
-import urllib.request
 from typing import Dict, Optional
 
+from ._http import HTTPStatusError, request_with_auth_retry
 from .config import ColabConfig
 from .mcp_client import parse_mcp_http_response
 
@@ -77,75 +76,62 @@ def forward_request(
         }
 
     data = json.dumps(req_dict).encode("utf-8")
-    endpoint = ColabConfig.DEFAULT_MCP_ENDPOINT
-    ColabConfig.validate_url(endpoint)
+    endpoint = ColabConfig.get_mcp_endpoint()
+    headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    session_id = state.get("mcp_session_id")
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
 
-    for attempt in range(2):
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        if auth_token:
-            headers["Authorization"] = f"Bearer {auth_token}"
-            if qp:
-                headers["x-goog-user-project"] = qp
-        if state.get("mcp_session_id"):
-            headers["Mcp-Session-Id"] = state["mcp_session_id"]  # type: ignore[assignment]
-
-        req = urllib.request.Request(
+    try:
+        raw_bytes, resp_headers = request_with_auth_retry(
             endpoint,
+            method="POST",
             data=data,
             headers=headers,
-            method="POST",
+            token=auth_token or None,
+            token_resolver=ColabConfig.get_token,
+            allow_401_retry=(not explicit_token and method not in PUBLIC_METHODS),
+            quota_project=qp,
+            timeout=timeout,
+            error_prefix="Colab endpoint HTTP error",
+            include_hint=False,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-                resp_headers = getattr(resp, "headers", None)
-                sid = _extract_mcp_session_id(resp_headers)
-                if sid:
-                    state["mcp_session_id"] = sid
-                if is_notification:
-                    return None
-                raw_body = resp.read().decode("utf-8")
-                ctype = resp_headers.get("Content-Type", "") if resp_headers else ""
-                return parse_mcp_http_response(raw_body, ctype)
-        except urllib.error.HTTPError as e:
-            if (
-                e.code == 401
-                and attempt == 0
-                and not explicit_token
-                and method not in PUBLIC_METHODS
-            ):
-                refreshed = ColabConfig.get_token(force_refresh=True)
-                if refreshed:
-                    auth_token = refreshed
-                    continue
-            if is_notification:
-                log(f"Notification HTTP error {e.code}")
-                return None
-            body = e.read().decode("utf-8", errors="replace")
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": e.code,
-                    "message": f"Colab endpoint HTTP error {e.code}: {body}",
-                },
-            }
-        except Exception as e:
-            if is_notification:
-                log(f"Notification dispatch error: {e}")
-                return None
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {
-                    "code": -32603,
-                    "message": f"Proxy dispatch failed: {str(e)}",
-                },
-            }
-
-    return None
+        sid = _extract_mcp_session_id(resp_headers)
+        if sid:
+            state["mcp_session_id"] = sid
+        if is_notification:
+            return None
+        raw_body = raw_bytes.decode("utf-8")
+        ctype = resp_headers.get("Content-Type", "") if resp_headers else ""
+        return parse_mcp_http_response(raw_body, ctype)
+    except HTTPStatusError as e:
+        if is_notification:
+            log(f"Notification HTTP error {e.code}")
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": f"Colab endpoint HTTP error {e.code}: {e.body}",
+                "data": {"http_status": e.code},
+            },
+        }
+    except Exception as e:
+        if is_notification:
+            log(f"Notification dispatch error: {e}")
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32603,
+                "message": f"Proxy dispatch failed: {e}",
+            },
+        }
 
 
 def run_proxy() -> None:

@@ -3,10 +3,11 @@
 
 import io
 import json
+import sys
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
-import colab_mcp.cli as cli
+from colab_mcp import cli
 from colab_mcp.config import ColabConfig
 
 
@@ -14,15 +15,17 @@ class TestColabCLI(unittest.TestCase):
 
     def test_check_command_unconfigured(self):
         # .env が存在する環境でも未設定ケースを確実に検証できるよう get_token_with_source をモック化
-        with patch(
-            "colab_mcp.config.ColabConfig.get_token_with_source",
-            return_value=(None, "none"),
+        with (
+            patch(
+                "colab_mcp.config.ColabConfig.get_token_with_source",
+                return_value=(None, "none"),
+            ),
+            patch("sys.stdout", new=io.StringIO()) as fake_out,
         ):
-            with patch("sys.stdout", new=io.StringIO()) as fake_out:
-                args = MagicMock()
-                cli.cmd_check(args)
-                output = fake_out.getvalue()
-                self.assertIn("[ACTION REQUIRED]", output)
+            args = MagicMock()
+            cli.cmd_check(args)
+            output = fake_out.getvalue()
+            self.assertIn("[ACTION REQUIRED]", output)
 
     @patch("colab_mcp.cli.get_client")
     def test_subscription_command(self, mock_get_client):
@@ -118,6 +121,96 @@ class TestColabCLI(unittest.TestCase):
             mock_harness.ensure_runtime.assert_called_once_with(
                 accelerator="NONE", shape="SHAPE_STANDARD"
             )
+
+    def test_get_client_enables_401_auto_refresh(self):
+        """get_client() が access_token を明示渡しせず _explicit_token=False にすることを検証する。"""
+        with (
+            patch.object(ColabConfig, "get_token", return_value="tok"),
+            patch.object(ColabConfig, "get_quota_project", return_value="proj-1"),
+        ):
+            client = cli.get_client()
+        self.assertFalse(client._explicit_token)
+
+    @patch("colab_mcp.cli.get_client")
+    def test_cli_separates_progress_to_stderr_and_json_to_stdout(self, mock_get_client):
+        mock_client = MagicMock()
+        mock_client.create_runtime.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1"}}
+        }
+        mock_client.get_runtime.return_value = {
+            "result": {
+                "structuredContent": {
+                    "name": "runtimes/rt-1",
+                    "connectionInfo": {"url": "https://rt-1.colab.dev", "token": "t"},
+                }
+            }
+        }
+        mock_get_client.return_value = mock_client
+
+        # runtimes create
+        args_rt = MagicMock(gpu="T4", tpu=None, shape="standard", id=None, show_secrets=False)
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            cli.cmd_runtimes_create(args_rt)
+        self.assertIn("Provisioning Colab runtime", err.getvalue())
+        parsed_rt = json.loads(out.getvalue())
+        self.assertEqual(parsed_rt["result"]["structuredContent"]["name"], "runtimes/rt-1")
+
+        # files upload
+        args_up = MagicMock(
+            runtime="runtimes/rt-1",
+            local_path="a.csv",
+            remote_path="content/a.csv",
+            show_secrets=False,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("colab_mcp.jupyter_proxy.JupyterProxy.upload_file_path", return_value={"name": "a.csv"}),
+            patch("sys.stdout", out),
+            patch("sys.stderr", err),
+        ):
+            cli.cmd_files_upload(args_up)
+        self.assertIn("Uploaded a.csv", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue()), {"name": "a.csv"})
+
+        # files download
+        args_dl = MagicMock(
+            runtime="runtimes/rt-1",
+            remote_path="content/a.csv",
+            local_path="a.csv",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("colab_mcp.jupyter_proxy.JupyterProxy.download_file_to_path", return_value=42),
+            patch("sys.stdout", out),
+            patch("sys.stderr", err),
+        ):
+            cli.cmd_files_download(args_dl)
+        self.assertIn("Downloaded content/a.csv", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["bytes"], 42)
+
+    def test_agent_run_mutually_exclusive_flags_and_timeout(self):
+        with (
+            patch.object(sys, "argv", ["colab-cli", "agent", "run", "-c", "1", "--cpu", "--gpu", "T4"]),
+            patch("sys.stderr", new=io.StringIO()),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            cli.main()
+        self.assertNotEqual(ctx.exception.code, 0)
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["colab-cli", "agent", "run", "-c", "1", "--gpu", "L4", "--timeout", "45"],
+            ),
+            patch("colab_mcp.agent.runner.ColabAgentHarness") as mock_harness_cls,
+            patch("sys.stdout", new=io.StringIO()),
+        ):
+            mock_harness = mock_harness_cls.return_value.__enter__.return_value
+            mock_harness.execute.return_value = {"status": "SUCCESS", "output": "ok"}
+            cli.main()
+            self.assertEqual(mock_harness_cls.call_args.kwargs["timeout"], 45)
 
 
 if __name__ == "__main__":
