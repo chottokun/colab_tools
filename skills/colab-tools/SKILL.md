@@ -85,6 +85,91 @@ with ColabAgentHarness(
     )
 ```
 
+## LLM Tool Calling Integration
+
+Use `to_openai_tools()` / `to_anthropic_tools()` to register Colab tools (`colab_run_code`, `colab_sync_and_run`, `colab_list_hardware_specs`, `colab_list_runtimes`, `colab_teardown`) and `execute_agent_tool()` to dispatch calls:
+
+```python
+from colab_mcp.agent import (
+    ColabAgentHarness,
+    execute_agent_tool,
+    to_anthropic_tools,
+    to_openai_tools,
+)
+
+openai_tools = to_openai_tools()
+claude_tools = to_anthropic_tools()
+
+with ColabAgentHarness(
+    auto_teardown=True,
+    validate_spec=True,
+    allowed_local_dir="./workspace",
+) as harness:
+    res = execute_agent_tool(
+        harness,
+        "colab_run_code",
+        {
+            "code": "import torch; print(torch.cuda.get_device_name(0))",
+            "accelerator": "G4",
+            "shape": "SHAPE_HIGHMEM",
+            "fallback_accelerators": ["A100", "L4", "T4"],
+            "min_vram_gb": 20.0,
+        },
+    )
+```
+
+## MCP Host Configuration (`mcpServers`)
+
+Register the zero-dependency stdio bridge in Claude Desktop, Claude Code, Cursor, or any MCP host (see `examples/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "colab": {
+      "command": "python3",
+      "args": ["-m", "colab_mcp.mcp_proxy"],
+      "env": {
+        "COLAB_QUOTA_PROJECT": "<YOUR_GCP_PROJECT_ID>"
+      }
+    }
+  }
+}
+```
+
+- Set `COLAB_MCP_ENDPOINT` only when overriding `https://colaboratory.googleapis.com/mcp` (e.g. testing/local proxy).
+- Upstream HTTP errors are returned as JSON-RPC 2.0 server error code `-32000` with `error.data.http_status`.
+
+## Return Schemas
+
+- **`harness.execute(code)`**:
+  ```json
+  {
+    "status": "SUCCESS | ERROR",
+    "execution_id": "<uuid>",
+    "output": "<combined truncated stdout/stderr/result>",
+    "output_truncated": false,
+    "stdout": "<optional truncated stdout>",
+    "stderr": "<optional truncated stderr>",
+    "result": "<optional expression result>",
+    "error": {
+      "name": "<ExceptionName>",
+      "value": "<message>",
+      "traceback": ["..."]
+    }
+  }
+  ```
+- **`harness.probe_hardware()`** (also stored in `harness.last_hardware_probe`):
+  ```json
+  {
+    "gpu_name": "NVIDIA L4",
+    "gpu_count": 1,
+    "vram_mib": 23034,
+    "vram_gb": 22.49,
+    "ram_gb": 52.96,
+    "gpus": [{"name": "NVIDIA L4", "vram_mib": 23034}]
+  }
+  ```
+
 ## Best Practices & Safety Rules
 
 1. **Prevent billing leaks**:

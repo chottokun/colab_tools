@@ -34,13 +34,14 @@ Standard-library Python client, runtime proxy, stdio MCP bridge, and CLI for int
 
 ## Components
 
-- **`ColabMCPClient` (`colab_mcp/mcp_client.py`)**: JSON-RPC 2.0 client over Streamable HTTP (JSON and SSE). Adds `x-goog-user-project` when configured and retries once on HTTP 401 by refreshing ADC credentials.
+- **`ColabMCPClient` (`colab_mcp/mcp_client.py`)**: JSON-RPC 2.0 client over Streamable HTTP (JSON and SSE). Uses `COLAB_MCP_ENDPOINT` if set, sends `x-goog-user-project` when configured, and retries once on HTTP 401 by refreshing ADC credentials (including on `list_tools()` error handling).
 - **`ColabRESTClient` (`colab_mcp/api.py`)**: REST client for `/v1beta` (`subscription`, `runtimespecs`, `runtimes`) and `/v1/operations` polling (`list_operations`, `get_operation`, `wait_operation`, `create_runtime(..., wait=True)`, `delete_runtime(..., wait=True)`).
-- **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: Direct file transfer via `upload_file_path` / `download_file_to_path` (streaming I/O) and `upload_file` / `download_file`. Supports percent-encoded remote paths, automatic parent directory creation, 30 MB chunked uploads, and HTTP `Range` downloads.
-- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: Runtime lifecycle helper supporting CPU (`NONE`), GPU (`T4`, `L4`, `G4`, `A100`, `H100`), and TPU (`V5E1`, `V6E1`). Checks spec eligibility (`validate_spec=True`), matches `shape` before reusing runtimes, tracks runtime ownership (`_owns_runtime`) to avoid deleting shared runtimes on `teardown()`, retries transient failures (`unavailable`, `deadline_exceeded`, `resource_exhausted`, HTTP 429/5xx) with backoff, refreshes expired proxy tokens, and truncates long outputs.
-- **Tool Schemas & Dispatcher (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`, `to_anthropic_tools()`, and `execute_agent_tool()`.
-- **Stdio MCP Proxy (`colab_mcp/mcp_proxy.py`)**: Forwards JSON-RPC 2.0 over stdin/stdout to `https://colaboratory.googleapis.com/mcp`, skips token lookup for unauthenticated methods (`initialize`, `notifications/initialized`, `tools/list`, `ping`), forwards `Mcp-Session-Id`, retries once on HTTP 401, and emits JSON-RPC `-32700` on invalid JSON input.
-- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`. Redacts sensitive fields (`token`, `access_token`, `refresh_token`, `client_secret`) by default (`--show-secrets` overrides) and supports `--cpu`, `--gpu`, and `--tpu`.
+- **Shared HTTP Helper (`colab_mcp/_http.py`)**: Centralizes URL validation, `x-goog-user-project` injection, 1x HTTP 401 token refresh retry, and `HTTPStatusError` handling across `api.py`, `mcp_client.py`, and `mcp_proxy.py`.
+- **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: Direct file transfer via `upload_file_path` / `download_file_to_path` (streaming I/O) and `upload_file` / `download_file`. Supports percent-encoded remote paths, automatic remote and local parent directory creation, atomic downloads (`tempfile` + `os.replace`), 30 MB chunked uploads, and HTTP `Range` downloads.
+- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: Runtime lifecycle helper supporting CPU (`NONE`), GPU (`T4`, `L4`, `G4`, `A100`, `H100`), and TPU (`V5E1`, `V6E1`). Supports ordered fallback accelerators (`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`), `validate_spec=True` eligibility skipping, unhealthy state filtering (`DELETING`, `FAILED`, etc.), `shape`-matched reuse, runtime ownership tracking (`_owns_runtime`), namespace-isolated and per-runtime-cached `nvidia-smi` hardware probing (`probe_hardware()`) with `min_vram_gb` guard, `allowed_local_dir` file transfer sandboxing, configurable `timeout` with `TimeoutError`/`URLError` retries, proxy token refresh, and long-output truncation.
+- **Tool Schemas & Dispatcher (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`, `to_anthropic_tools()`, and `execute_agent_tool()`, exposing `fallback_accelerators`, `min_vram_gb`, and `shape` on `colab_run_code` / `colab_sync_and_run`.
+- **Stdio MCP Proxy (`colab_mcp/mcp_proxy.py`)**: Forwards JSON-RPC 2.0 over stdin/stdout to `COLAB_MCP_ENDPOINT` (default `https://colaboratory.googleapis.com/mcp`), skips token lookup for unauthenticated methods (`initialize`, `notifications/initialized`, `tools/list`, `ping`), forwards `Mcp-Session-Id`, retries once on HTTP 401, emits JSON-RPC `-32700` on invalid JSON input, and returns JSON-RPC `-32000` with `error.data.http_status` on upstream HTTP errors.
+- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`. Separates progress logs (`stderr`) from pure JSON output (`stdout`, pipeable to `jq`), redacts sensitive fields and `Bearer <token>` values by default (`--show-secrets` overrides), enforces mutually exclusive hardware flags, supports comma-separated fallback lists on `runtimes create` / `agent run`, and provides `--timeout` and `--min-vram-gb`.
 
 ---
 
@@ -99,6 +100,7 @@ colab-cli check
 | `COLAB_QUOTA_PROJECT` | GCP quota project ID | Falls back to `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`, or `quota_project_id` in ADC JSON |
 | `COLAB_API_TOKEN` | Explicit OAuth access token | Auto-invalidated in-process on 401 fallback (`GOOGLE_OAUTH_TOKEN`, `GCLOUD_AUTH_TOKEN` also checked) |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Custom ADC JSON path | Defaults to `~/.config/gcloud/application_default_credentials.json` |
+| `COLAB_MCP_ENDPOINT` | Override Hosted MCP endpoint URL | Defaults to `https://colaboratory.googleapis.com/mcp` |
 | `COLAB_IGNORE_CWD_DOTENV` | Skip `.env` in working directory | Set to `1` or `true` to load only `~/.env.colab` |
 | `COLAB_SKIP_LIVE_TESTS` | Skip live endpoint tests | Set to `1` or `true` to skip `test_live_mcp.py` in `run_tests.py` |
 
@@ -115,23 +117,39 @@ with ColabAgentHarness(
     auto_teardown=True,
     default_accelerator="T4",
     validate_spec=True,
+    timeout=120,
+    allowed_local_dir="./workspace",
 ) as agent:
+    agent.ensure_runtime(
+        accelerators=["G4", "A100", "L4", "T4"],
+        shape="SHAPE_HIGHMEM",
+        min_vram_gb=48.0,  # checks actual nvidia-smi GiB; tears down owned runtime if unmet
+    )
+    print("Hardware:", agent.last_hardware_probe)
     result = agent.execute("import torch; print(torch.cuda.is_available())")
     print(result["status"], result["output"])
 ```
 
+> **Note on `min_vram_gb` thresholds**: `probe_hardware()` reports `nvidia-smi` **actual GiB**, which is slightly below marketing GB (T4 `~15.0 GiB`, L4 `~22.5 GiB`, A100-40GB `~39.6–40.0 GiB`, A100-80GB `~79.4–80.0 GiB`). Use e.g. `20`–`22` for L4 and `48`–`70` to reject 40GB A100.
+
 #### File Sync & Execution
 
 ```python
-with ColabAgentHarness(auto_teardown=True, default_accelerator="NONE") as agent:
+with ColabAgentHarness(
+    auto_teardown=True,
+    default_accelerator="NONE",
+    allowed_local_dir="./workspace",
+) as agent:
     result = agent.sync_and_run(
         code="""
 import pandas as pd
 df = pd.read_csv('content/dataset.csv')
 df.describe().to_json('content/summary.json')
 """,
-        upload_files={"./local_data.csv": "content/dataset.csv"},
-        download_files={"content/summary.json": "./summary.json"},
+        upload_files={"./workspace/local_data.csv": "content/dataset.csv"},
+        download_files={"content/summary.json": "./workspace/summary.json"},
+        accelerator="NONE",
+        shape="SHAPE_STANDARD",
     )
 ```
 
@@ -164,15 +182,26 @@ from colab_mcp.agent import (
 openai_tools = to_openai_tools()
 claude_tools = to_anthropic_tools()
 
-with ColabAgentHarness(auto_teardown=True) as harness:
+with ColabAgentHarness(
+    auto_teardown=True,
+    allowed_local_dir="./workspace",
+) as harness:
     res = execute_agent_tool(
         harness,
         "colab_run_code",
-        {"code": "print(1 + 1)", "accelerator": "NONE"},
+        {
+            "code": "import torch; print(torch.cuda.get_device_name(0))",
+            "accelerator": "G4",
+            "shape": "SHAPE_HIGHMEM",
+            "fallback_accelerators": ["A100", "L4", "T4"],
+            "min_vram_gb": 20.0,
+        },
     )
 ```
 
 ### CLI (`colab-cli` / `python3 -m colab_mcp.cli`)
+
+Progress messages are written to `stderr` and results are emitted as pure JSON to `stdout`, so commands pipe cleanly into `jq`.
 
 ```bash
 # Check configuration
@@ -184,23 +213,23 @@ colab-cli specs
 
 # Runtimes (connectionInfo.token is masked as ***REDACTED*** by default)
 colab-cli runtimes list
-colab-cli runtimes create --gpu T4 --shape standard
+colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem | jq .
 colab-cli runtimes get <RUNTIME_NAME>          # pass --show-secrets to print raw tokens
 colab-cli runtimes delete <RUNTIME_NAME>
 
 # Sessions & execution
 colab-cli sessions create <RUNTIME_NAME>
 colab-cli sessions list <RUNTIME_NAME>
-colab-cli exec --session <SESSION_NAME> -c "print('hello')"
+colab-cli exec --session <SESSION_NAME> -c "print('hello')" --timeout 120
 colab-cli sessions delete <SESSION_NAME>
 
-# Streaming file transfer
+# Streaming file transfer (creates missing local parent dirs; atomic download write)
 colab-cli files upload <RUNTIME_NAME> ./local.bin content/remote.bin
-colab-cli files download <RUNTIME_NAME> content/remote.bin ./downloaded.bin
+colab-cli files download <RUNTIME_NAME> content/remote.bin ./outputs/downloaded.bin
 
-# Agent one-liner & schemas
+# Agent one-liner & schemas (mutually exclusive: --cpu / --gpu / --tpu)
 colab-cli agent run --cpu --validate-spec --teardown -c "print('CPU OK')"
-colab-cli agent run --gpu T4 --teardown -f train.py
+colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --teardown --timeout 120 -f train.py
 colab-cli agent tools --format openai
 colab-cli agent tools --format anthropic
 
@@ -226,31 +255,40 @@ Example configuration (`examples/mcp_config.json`) using ADC auto-refresh with o
 }
 ```
 
-### Bundled `colab-operator` Skill
+### Bundled Agent Skills
 
-This repository also bundles [`skills/colab-operator/SKILL.md`](skills/colab-operator/SKILL.md), an abridged reference derived from [`googlecolab/google-colab-cli`](https://github.com/googlecolab/google-colab-cli) for terminal agents using the official `colab` CLI.
+- **[`skills/colab-tools/SKILL.md`](skills/colab-tools/SKILL.md)**: Self-contained guide for AI agents integrating this repository's `colab-cli`, `ColabAgentHarness`, LLM tool schemas, and stdio MCP proxy (including fallback, `min_vram_gb` GiB notes, and return schemas).
+- **[`skills/colab-operator/SKILL.md`](skills/colab-operator/SKILL.md)**: Abridged reference derived from [`googlecolab/google-colab-cli`](https://github.com/googlecolab/google-colab-cli) for terminal agents using the official `colab` CLI.
 
 ---
 
 ## Security
 
 - **URL validation (`ColabConfig.validate_url`)**: Allows only `https://` URLs and `http://` on loopback hosts (`localhost`, `127.0.0.1`, `::1`).
-- **Secret redaction (`ColabConfig.redact_secrets`)**: CLI runtime outputs and `execute_agent_tool("colab_list_runtimes")` mask `token`, `access_token`, `refresh_token`, `client_secret`, and `authorization` values as `***REDACTED***` by default.
+- **Secret redaction (`ColabConfig.redact_secrets`)**: CLI runtime outputs and `execute_agent_tool("colab_list_runtimes")` mask `token`, `access_token`, `refresh_token`, `client_secret`, and `authorization` values—plus plain-text `Bearer <token>` strings—as `***REDACTED***` by default.
+- **File transfer sandboxing (`allowed_local_dir`)**: Restricts agent `upload_files` / `download_files` paths to a single directory tree via `os.path.realpath()` and `os.path.commonpath()`, blocking `../` traversal and escaping symlinks.
+- **Thread-safe config caching**: `ColabConfig` guards token caches and `.env` loading with a re-entrant lock (`threading.RLock`).
 - **Working-directory `.env` opt-out**: Set `COLAB_IGNORE_CWD_DOTENV=1` to skip loading `.env` / `.env.colab` from the current working directory.
-- **Static analysis**: Checked via `bandit -r colab_mcp` and `pip-audit` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Static analysis**: Checked via `ruff`, `mypy`, `bandit -r colab_mcp`, and `pip-audit` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ---
 
 ## Testing
 
 ```bash
+# Install dev tools (pytest, ruff, mypy, bandit)
+pip install -e ".[dev]"
+
 # Run all tests (unit, integration, and live MCP schema contract tests)
 python3 run_tests.py
+pytest -v
 
 # Run offline unit tests only
 python3 run_tests.py --offline
 
-# Syntax check and SAST
+# Lint, type check, syntax check, and SAST
+ruff check colab_mcp tests
+mypy colab_mcp
 python3 -m compileall -q colab_mcp tests examples
 bandit -r colab_mcp
 ```

@@ -34,13 +34,14 @@ Google Colab Hosted MCP エンドポイント（`https://colaboratory.googleapis
 
 ## コンポーネント
 
-- **`ColabMCPClient` (`colab_mcp/mcp_client.py`)**: Streamable HTTP（JSON / SSE）対応の JSON-RPC 2.0 クライアント。設定されたクオータプロジェクトを `x-goog-user-project` ヘッダとして送信し、HTTP 401 時は ADC からトークンを再取得して 1 回リトライします。
+- **`ColabMCPClient` (`colab_mcp/mcp_client.py`)**: Streamable HTTP（JSON / SSE）対応の JSON-RPC 2.0 クライアント。`COLAB_MCP_ENDPOINT` による上書き、クオータプロジェクトの `x-goog-user-project` 付与、HTTP 401 時の ADC 自動リフレッシュリトライ（および `list_tools()` のエラーハンドリング）を行います。
 - **`ColabRESTClient` (`colab_mcp/api.py`)**: `/v1beta`（`subscription`, `runtimespecs`, `runtimes`）および `/v1/operations` ポーリング（`list_operations`, `get_operation`, `wait_operation`, `create_runtime(..., wait=True)`, `delete_runtime(..., wait=True)`）に対応した REST クライアント。
-- **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: `upload_file_path` / `download_file_to_path`（ストリーミング I/O）および `upload_file` / `download_file` による直接ファイル転送。パスの URL パーセントエンコード、親ディレクトリ自動作成、30 MB チャンク分割アップロード、HTTP `Range` ダウンロードに対応しています。
-- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: CPU (`NONE`) / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`V5E1`, `V6E1`) のライフサイクル管理。`validate_spec=True` による事前適格性確認、`shape` 一致を確認してからの再利用、所有権フラグ（`_owns_runtime`）による共有ランタイムの誤削除防止、一時障害（`unavailable`, `deadline_exceeded`, `resource_exhausted`, HTTP 429/5xx）の指数バックオフリトライ、プロキシトークン自動再取得、長出力トランケーションを行います。
-- **ツールスキーマ & ディスパッチャ (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`、`to_anthropic_tools()`、`execute_agent_tool()` を提供します。
-- **Stdio MCP プロキシ (`colab_mcp/mcp_proxy.py`)**: 標準入出力上の JSON-RPC 2.0 を `https://colaboratory.googleapis.com/mcp` へ転送します。認証不要メソッド（`initialize`, `notifications/initialized`, `tools/list`, `ping`）ではトークン解決をスキップし、`Mcp-Session-Id` 転送、401 時リフレッシュリトライ、不正 JSON 受信時の `-32700` Parse Error 返却を行います。
-- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`。既定で機密フィールド（`token`, `access_token`, `refresh_token`, `client_secret`）をマスク表示し（`--show-secrets` で解除）、`--cpu` / `--gpu` / `--tpu` 指定に対応しています。
+- **共通 HTTP ヘルパー (`colab_mcp/_http.py`)**: URL 検証、`x-goog-user-project` 付与、HTTP 401 時 1 回リフレッシュリトライ、`HTTPStatusError` 送出を `api.py` / `mcp_client.py` / `mcp_proxy.py` で共通化しています。
+- **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: `upload_file_path` / `download_file_to_path`（ストリーミング I/O）および `upload_file` / `download_file` による直接ファイル転送。パスの URL パーセントエンコード、リモート／ローカル親ディレクトリの自動作成、一時ファイル＋`os.replace` によるアトミックダウンロード、30 MB チャンク分割アップロード、HTTP `Range` ダウンロードに対応しています。
+- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: CPU (`NONE`) / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`V5E1`, `V6E1`) のライフサイクル管理。カンマ区切り／リストによるフォールバック指定（`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`）、`validate_spec=True` による非対象スペックのスキップ、異常状態（`DELETING`, `FAILED` 等）の除外、`shape` 一致再利用、所有権フラグ（`_owns_runtime`）による共有ランタイムの誤削除防止、名前空間非汚染・キャッシュ付き `nvidia-smi` 実測プローブ（`probe_hardware()`）と `min_vram_gb` ガード、`allowed_local_dir` サンドボックス、`timeout` 設定と `TimeoutError`/`URLError` リトライ、プロキシトークン自動再取得、長出力トランケーションを行います。
+- **ツールスキーマ & ディスパッチャ (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`、`to_anthropic_tools()`、`execute_agent_tool()` を提供し、`colab_run_code` / `colab_sync_and_run` に `fallback_accelerators`・`min_vram_gb`・`shape` を露出しています。
+- **Stdio MCP プロキシ (`colab_mcp/mcp_proxy.py`)**: 標準入出力上の JSON-RPC 2.0 を `COLAB_MCP_ENDPOINT`（既定 `https://colaboratory.googleapis.com/mcp`）へ転送します。認証不要メソッド（`initialize`, `notifications/initialized`, `tools/list`, `ping`）ではトークン解決をスキップし、`Mcp-Session-Id` 転送、401 時リフレッシュリトライ、不正 JSON 受信時の `-32700` Parse Error 返却、上流 HTTP エラー時の JSON-RPC `-32000`（`error.data.http_status` 付き）返却を行います。
+- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`。進捗ログ（`stderr`）と純粋な JSON 出力（`stdout`、`jq` 連携可）を分離し、既定で機密フィールドおよび `Bearer <token>` をマスク表示します（`--show-secrets` で解除）。ハードウェア指定フラグの排他制御、`runtimes create` / `agent run` のカンマ区切りフォールバック、`--timeout`、`--min-vram-gb` に対応しています。
 
 ---
 
@@ -99,6 +100,7 @@ colab-cli check
 | `COLAB_QUOTA_PROJECT` | GCP クオータプロジェクト ID | `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_CLOUD_PROJECT`, `GCLOUD_PROJECT`, ADC JSON の `quota_project_id` も参照 |
 | `COLAB_API_TOKEN` | 明示的アクセストークン | 401 発生時はプロセス内で無効化し ADC へ切替（`GOOGLE_OAUTH_TOKEN`, `GCLOUD_AUTH_TOKEN` も参照） |
 | `GOOGLE_APPLICATION_CREDENTIALS` | ADC JSON のカスタムパス | 未指定時は `~/.config/gcloud/application_default_credentials.json` |
+| `COLAB_MCP_ENDPOINT` | Hosted MCP エンドポイントの上書き | 未指定時は `https://colaboratory.googleapis.com/mcp` |
 | `COLAB_IGNORE_CWD_DOTENV` | 作業ディレクトリ `.env` の無視 | `1` または `true` で `~/.env.colab` のみ読込 |
 | `COLAB_SKIP_LIVE_TESTS` | ライブテストのスキップ | `1` または `true` で `run_tests.py` の `test_live_mcp.py` を除外 |
 
@@ -115,23 +117,39 @@ with ColabAgentHarness(
     auto_teardown=True,
     default_accelerator="T4",
     validate_spec=True,
+    timeout=120,
+    allowed_local_dir="./workspace",
 ) as agent:
+    agent.ensure_runtime(
+        accelerators=["G4", "A100", "L4", "T4"],
+        shape="SHAPE_HIGHMEM",
+        min_vram_gb=48.0,  # nvidia-smi 実測 GiB を検証し、未達なら所有ランタイムを即切断
+    )
+    print("Hardware:", agent.last_hardware_probe)
     result = agent.execute("import torch; print(torch.cuda.is_available())")
     print(result["status"], result["output"])
 ```
 
+> **`min_vram_gb` の目安**: `probe_hardware()` は `nvidia-smi` の**実測 GiB** を返すため、公称 GB よりわずかに小さくなります（T4 `~15.0 GiB`、L4 `~22.5 GiB`、A100-40GB `~39.6–40.0 GiB`、A100-80GB `~79.4–80.0 GiB`）。L4 狙いなら `20`〜`22`、40GB A100 を弾いて 80GB を狙うなら `48`〜`70` を指定してください。
+
 #### ファイル同期と実行
 
 ```python
-with ColabAgentHarness(auto_teardown=True, default_accelerator="NONE") as agent:
+with ColabAgentHarness(
+    auto_teardown=True,
+    default_accelerator="NONE",
+    allowed_local_dir="./workspace",
+) as agent:
     result = agent.sync_and_run(
         code="""
 import pandas as pd
 df = pd.read_csv('content/dataset.csv')
 df.describe().to_json('content/summary.json')
 """,
-        upload_files={"./local_data.csv": "content/dataset.csv"},
-        download_files={"content/summary.json": "./summary.json"},
+        upload_files={"./workspace/local_data.csv": "content/dataset.csv"},
+        download_files={"content/summary.json": "./workspace/summary.json"},
+        accelerator="NONE",
+        shape="SHAPE_STANDARD",
     )
 ```
 
@@ -164,15 +182,26 @@ from colab_mcp.agent import (
 openai_tools = to_openai_tools()
 claude_tools = to_anthropic_tools()
 
-with ColabAgentHarness(auto_teardown=True) as harness:
+with ColabAgentHarness(
+    auto_teardown=True,
+    allowed_local_dir="./workspace",
+) as harness:
     res = execute_agent_tool(
         harness,
         "colab_run_code",
-        {"code": "print(1 + 1)", "accelerator": "NONE"},
+        {
+            "code": "import torch; print(torch.cuda.get_device_name(0))",
+            "accelerator": "G4",
+            "shape": "SHAPE_HIGHMEM",
+            "fallback_accelerators": ["A100", "L4", "T4"],
+            "min_vram_gb": 20.0,
+        },
     )
 ```
 
 ### CLI (`colab-cli` / `python3 -m colab_mcp.cli`)
+
+進捗メッセージは `stderr`、結果は純粋な JSON として `stdout` に出力されるため、`jq` 等のパイプ処理とそのまま組み合わせられます。
 
 ```bash
 # 設定確認
@@ -184,23 +213,23 @@ colab-cli specs
 
 # ランタイム操作（connectionInfo.token は既定で ***REDACTED*** にマスク表示）
 colab-cli runtimes list
-colab-cli runtimes create --gpu T4 --shape standard
+colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem | jq .
 colab-cli runtimes get <RUNTIME_NAME>          # 生トークンが必要な場合のみ --show-secrets を指定
 colab-cli runtimes delete <RUNTIME_NAME>
 
 # セッション操作と実行
 colab-cli sessions create <RUNTIME_NAME>
 colab-cli sessions list <RUNTIME_NAME>
-colab-cli exec --session <SESSION_NAME> -c "print('hello')"
+colab-cli exec --session <SESSION_NAME> -c "print('hello')" --timeout 120
 colab-cli sessions delete <SESSION_NAME>
 
-# ストリーミングファイル転送
+# ストリーミングファイル転送（ローカル親ディレクトリ自動作成＋アトミック書き込み）
 colab-cli files upload <RUNTIME_NAME> ./local.bin content/remote.bin
-colab-cli files download <RUNTIME_NAME> content/remote.bin ./downloaded.bin
+colab-cli files download <RUNTIME_NAME> content/remote.bin ./outputs/downloaded.bin
 
-# 自律実行ワンライナーとツール定義出力
+# 自律実行ワンライナーとツール定義出力（--cpu / --gpu / --tpu は排他）
 colab-cli agent run --cpu --validate-spec --teardown -c "print('CPU OK')"
-colab-cli agent run --gpu T4 --teardown -f train.py
+colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --teardown --timeout 120 -f train.py
 colab-cli agent tools --format openai
 colab-cli agent tools --format anthropic
 
@@ -226,31 +255,40 @@ ADC 自動更新を利用する場合、`COLAB_QUOTA_PROJECT` のみを指定す
 }
 ```
 
-### 同梱スキル `colab-operator`
+### 同梱エージェントスキル
 
-公式 `colab` CLI を使用するターミナルエージェント向けのリファレンスとして、[`googlecolab/google-colab-cli`](https://github.com/googlecolab/google-colab-cli) 由来の抜粋ファイル [`skills/colab-operator/SKILL.md`](skills/colab-operator/SKILL.md) を同梱しています。
+- **[`skills/colab-tools/SKILL.md`](skills/colab-tools/SKILL.md)**: 本リポジトリの `colab-cli` / `ColabAgentHarness` / LLM ツール定義 / stdio MCP プロキシを AI エージェントがそのまま組み込むためのリファレンス（フォールバック、`min_vram_gb` の GiB 目安、返り値スキーマ含む）。
+- **[`skills/colab-operator/SKILL.md`](skills/colab-operator/SKILL.md)**: 公式 `colab` CLI を使用するターミナルエージェント向けリファレンス（[`googlecolab/google-colab-cli`](https://github.com/googlecolab/google-colab-cli) 由来の抜粋）。
 
 ---
 
 ## セキュリティ
 
 - **URL 検証 (`ColabConfig.validate_url`)**: `https://` およびループバックホスト（`localhost`, `127.0.0.1`, `::1`）上の `http://` のみを許可します。
-- **機密値のマスク (`ColabConfig.redact_secrets`)**: CLI のランタイム出力や `execute_agent_tool("colab_list_runtimes")` において、`token`、`access_token`、`refresh_token`、`client_secret`、`authorization` を既定で `***REDACTED***` に置換します。
+- **機密値のマスク (`ColabConfig.redact_secrets`)**: CLI のランタイム出力や `execute_agent_tool("colab_list_runtimes")` において、`token`、`access_token`、`refresh_token`、`client_secret`、`authorization` および平文中の `Bearer <token>` を既定で `***REDACTED***` に置換します。
+- **ファイル転送サンドボックス (`allowed_local_dir`)**: `os.path.realpath()` と `os.path.commonpath()` により、エージェントの `upload_files` / `download_files` を指定ディレクトリ配下に制限し、`../` トラバーサルや外部シンボリックリンクを拒否します。
+- **スレッドセーフな設定キャッシュ**: `ColabConfig` のトークンキャッシュおよび `.env` 読み込みを `threading.RLock` で保護しています。
 - **作業ディレクトリ `.env` の無効化**: `COLAB_IGNORE_CWD_DOTENV=1` を指定すると、カレントディレクトリの `.env` / `.env.colab` を読み込みません。
-- **静的解析**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) で `bandit -r colab_mcp` および `pip-audit` を実行しています。
+- **静的解析**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) で `ruff`、`mypy`、`bandit -r colab_mcp` および `pip-audit` を実行しています。
 
 ---
 
 ## テスト
 
 ```bash
+# 開発用ツール（pytest, ruff, mypy, bandit）のインストール
+pip install -e ".[dev]"
+
 # 全テスト実行（単体・統合・ライブ MCP スキーマ契約テスト）
 python3 run_tests.py
+pytest -v
 
 # オフライン単体テストのみ実行
 python3 run_tests.py --offline
 
-# 構文確認・静的セキュリティ解析
+# 静的解析・型チェック・構文確認・SAST
+ruff check colab_mcp tests
+mypy colab_mcp
 python3 -m compileall -q colab_mcp tests examples
 bandit -r colab_mcp
 ```
