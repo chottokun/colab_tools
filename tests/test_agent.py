@@ -566,6 +566,247 @@ class TestColabAgent(unittest.TestCase):
             with self.assertRaises(ValueError):
                 harness.sync_and_run("pass", download_files={"content/x": outside})
 
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_harness_accelerator_fallback_on_503_and_no_fallback_on_403(
+        self, mock_create, mock_list
+    ):
+        """HTTP 503 では次候補へフォールバックし、非容量エラー（HTTP 403）では即時失敗することを検証する。"""
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_create.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            {"result": {"structuredContent": {"name": "runtimes/a100-rt"}}},
+        ]
+        harness = ColabAgentHarness(access_token="fake-token")
+        rt = harness.ensure_runtime(
+            accelerator="G4,A100,L4,T4", shape="SHAPE_HIGHMEM"
+        )
+        self.assertEqual(rt, "runtimes/a100-rt")
+        self.assertEqual(mock_create.call_count, 2)
+        self.assertEqual(mock_create.call_args_list[0].kwargs["spec"]["accelerator"], "G4")
+        self.assertEqual(mock_create.call_args_list[1].kwargs["spec"]["accelerator"], "A100")
+
+        # HTTP 403 はフォールバック対象外
+        mock_create.reset_mock()
+        mock_create.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 403]: PERMISSION_DENIED")
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            harness.ensure_runtime(
+                accelerator="G4,A100", shape="SHAPE_HIGHMEM", reuse_existing=False
+            )
+        self.assertIn("403", str(ctx.exception))
+        self.assertEqual(mock_create.call_count, 1)
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtime_specs")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_harness_validate_spec_skips_ineligible_candidates(
+        self, mock_create, mock_list, mock_specs
+    ):
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_specs.return_value = {
+            "result": {
+                "structuredContent": {
+                    "runtimeSpecs": [
+                        {
+                            "eligible": False,
+                            "key": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"},
+                        },
+                        {
+                            "eligible": True,
+                            "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+                        },
+                    ]
+                }
+            }
+        }
+        mock_create.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/l4-rt"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token", validate_spec=True)
+        rt = harness.ensure_runtime(accelerators=["G4", "L4"])
+        self.assertEqual(rt, "runtimes/l4-rt")
+        mock_create.assert_called_once()
+        self.assertEqual(mock_create.call_args.kwargs["spec"]["accelerator"], "L4")
+
+        # 全候補が非対象なら ValueError
+        with self.assertRaises(ValueError):
+            harness.ensure_runtime(accelerators=["G4", "H100"], reuse_existing=False)
+
+    def test_harness_probe_hardware_parses_noisy_stdout_and_caches(self):
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+        noisy = (
+            "WARNING: some unrelated stderr or banner\n"
+            '__COLAB_HW_PROBE__:{"gpu_name": "NVIDIA L4", "gpu_count": 1, '
+            '"vram_mib": 23034, "vram_gb": 22.49, "ram_gb": 52.96, '
+            '"gpus": [{"name": "NVIDIA L4", "vram_mib": 23034}]}\n'
+            "trailing log line\n"
+        )
+        # 名前空間を汚さない自己削除関数ラッパーになっていること
+        self.assertIn("def __colab_hw_probe():", harness._HARDWARE_PROBE_CODE)
+        self.assertIn("del __colab_hw_probe", harness._HARDWARE_PROBE_CODE)
+
+        with patch.object(
+            harness, "execute", return_value={"status": "SUCCESS", "stdout": noisy}
+        ) as mock_exec:
+            p1 = harness.probe_hardware()
+            p2 = harness.probe_hardware()
+            self.assertEqual(p1["gpu_name"], "NVIDIA L4")
+            self.assertEqual(p1["vram_gb"], 22.49)
+            self.assertEqual(p1, p2)
+            mock_exec.assert_called_once()
+
+            harness.probe_hardware(force=True)
+            self.assertEqual(mock_exec.call_count, 2)
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.delete_runtime")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_harness_min_vram_gb_guard_tears_down_on_40gb_a100(
+        self, mock_create, mock_list, mock_delete
+    ):
+        """A100 40GB が割り当てられた際、min_vram_gb=48 未達なら即 teardown して失敗することを検証する。"""
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_create.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/a100-40g"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        probe_out = (
+            '__COLAB_HW_PROBE__:{"gpu_name": "NVIDIA A100-SXM4-40GB", '
+            '"gpu_count": 1, "vram_mib": 40960, "vram_gb": 40.0, "ram_gb": 83.47, '
+            '"gpus": [{"name": "NVIDIA A100-SXM4-40GB", "vram_mib": 40960}]}'
+        )
+        with (
+            patch.object(
+                harness, "execute", return_value={"status": "SUCCESS", "stdout": probe_out}
+            ),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            harness.ensure_runtime(accelerator="A100", min_vram_gb=48.0)
+
+        self.assertIn("40.0 GB VRAM", str(ctx.exception))
+        mock_delete.assert_called_once_with("runtimes/a100-40g", allow_missing=True)
+        self.assertIsNone(harness.active_runtime)
+        self.assertIsNone(harness.active_runtime_spec)
+        self.assertIsNone(harness.last_hardware_probe)
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.delete_runtime")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_harness_skips_unowned_low_vram_runtime_and_provisions_new(
+        self, mock_create, mock_list, mock_delete
+    ):
+        """reuse_existing=True で既存未所有ランタイムが min_vram_gb 未達なら削除せずスキップし新規確保する。"""
+        mock_list.return_value = {
+            "result": {
+                "structuredContent": {
+                    "runtimes": [
+                        {
+                            "name": "runtimes/shared-t4",
+                            "state": "RUNNING",
+                            "runtimeSpec": {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": "T4",
+                                "shape": "SHAPE_STANDARD",
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+        mock_create.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/new-a100-80g"}}
+        }
+        t4_probe = (
+            '__COLAB_HW_PROBE__:{"gpu_name": "Tesla T4", "gpu_count": 1, '
+            '"vram_mib": 15360, "vram_gb": 15.0, "ram_gb": 12.68, '
+            '"gpus": [{"name": "Tesla T4", "vram_mib": 15360}]}'
+        )
+        a100_probe = (
+            '__COLAB_HW_PROBE__:{"gpu_name": "NVIDIA A100-SXM4-80GB", "gpu_count": 1, '
+            '"vram_mib": 81920, "vram_gb": 80.0, "ram_gb": 167.0, '
+            '"gpus": [{"name": "NVIDIA A100-SXM4-80GB", "vram_mib": 81920}]}'
+        )
+        harness = ColabAgentHarness(access_token="fake-token")
+        with patch.object(
+            harness,
+            "execute",
+            side_effect=[
+                {"status": "SUCCESS", "stdout": t4_probe},
+                {"status": "SUCCESS", "stdout": a100_probe},
+            ],
+        ):
+            rt = harness.ensure_runtime(
+                accelerators=["T4", "A100"], min_vram_gb=48.0, reuse_existing=True
+            )
+        self.assertEqual(rt, "runtimes/new-a100-80g")
+        self.assertTrue(harness._owns_runtime)
+        mock_delete.assert_not_called()
+        mock_create.assert_called_once()
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_harness_reuse_existing_false_ignores_active_runtime(self, mock_create):
+        mock_create.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/fresh-t4"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/old-t4"
+        harness.active_runtime_spec = {
+            "variant": "VARIANT_GPU",
+            "accelerator": "T4",
+            "shape": "SHAPE_STANDARD",
+        }
+        rt = harness.ensure_runtime(accelerator="T4", reuse_existing=False)
+        self.assertEqual(rt, "runtimes/fresh-t4")
+        mock_create.assert_called_once()
+
+    def test_execute_agent_tool_forwards_fallback_and_min_vram(self):
+        harness = ColabAgentHarness(access_token="fake-token")
+        with (
+            patch.object(harness, "ensure_runtime", return_value="runtimes/rt-1") as mock_ensure,
+            patch.object(harness, "execute", return_value={"status": "SUCCESS", "output": "ok"}),
+            patch.object(harness, "sync_and_run", return_value={"status": "SUCCESS", "output": "ok"}) as mock_sync,
+        ):
+            execute_agent_tool(
+                harness,
+                "colab_run_code",
+                {
+                    "code": "print(1)",
+                    "accelerator": "G4",
+                    "fallback_accelerators": ["A100", "L4"],
+                    "min_vram_gb": 20.0,
+                },
+            )
+            mock_ensure.assert_called_once_with(
+                accelerator="G4",
+                shape="SHAPE_STANDARD",
+                accelerators=["A100", "L4"],
+                min_vram_gb=20.0,
+            )
+
+            execute_agent_tool(
+                harness,
+                "colab_sync_and_run",
+                {
+                    "code": "print(2)",
+                    "accelerator": "A100",
+                    "shape": "SHAPE_HIGHMEM",
+                    "fallback_accelerators": ["L4", "T4"],
+                    "min_vram_gb": 48.0,
+                },
+            )
+            mock_sync.assert_called_once_with(
+                code="print(2)",
+                upload_files=None,
+                download_files=None,
+                accelerator="A100",
+                shape="SHAPE_HIGHMEM",
+                accelerators=["L4", "T4"],
+                min_vram_gb=48.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

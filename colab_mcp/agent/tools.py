@@ -48,6 +48,18 @@ def get_agent_tool_definitions() -> List[Dict[str, Any]]:
                         "default": "SHAPE_STANDARD",
                         "description": "System RAM shape.",
                     },
+                    "fallback_accelerators": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": SUPPORTED_ACCELERATORS},
+                        "description": "Ordered fallback accelerators to try if the primary choice lacks capacity.",
+                    },
+                    "min_vram_gb": {
+                        "type": "number",
+                        "description": (
+                            "Minimum required GPU VRAM verified via nvidia-smi in actual GiB "
+                            "(e.g. ~15 for T4, ~22.5 for L4, ~39.6-40 for A100-40GB, ~79.4-80 for A100-80GB)."
+                        ),
+                    },
                 },
                 "required": ["code"],
             },
@@ -84,6 +96,18 @@ def get_agent_tool_definitions() -> List[Dict[str, Any]]:
                         "enum": ["SHAPE_STANDARD", "SHAPE_HIGHMEM"],
                         "default": "SHAPE_STANDARD",
                         "description": "System RAM shape.",
+                    },
+                    "fallback_accelerators": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": SUPPORTED_ACCELERATORS},
+                        "description": "Ordered fallback accelerators to try if the primary choice lacks capacity.",
+                    },
+                    "min_vram_gb": {
+                        "type": "number",
+                        "description": (
+                            "Minimum required GPU VRAM verified via nvidia-smi in actual GiB "
+                            "(e.g. ~15 for T4, ~22.5 for L4, ~39.6-40 for A100-40GB, ~79.4-80 for A100-80GB)."
+                        ),
                     },
                 },
                 "required": ["code"],
@@ -155,23 +179,33 @@ def execute_agent_tool(
         code = args.get("code")
         if not isinstance(code, str):
             raise ValueError("colab_run_code には文字列の 'code' 引数が必要です。")
-        harness.ensure_runtime(
-            accelerator=args.get("accelerator"),
-            shape=args.get("shape", "SHAPE_STANDARD"),
-        )
+        ensure_kwargs: Dict[str, Any] = {
+            "accelerator": args.get("accelerator"),
+            "shape": args.get("shape", "SHAPE_STANDARD"),
+        }
+        if args.get("fallback_accelerators") is not None:
+            ensure_kwargs["accelerators"] = args["fallback_accelerators"]
+        if args.get("min_vram_gb") is not None:
+            ensure_kwargs["min_vram_gb"] = args["min_vram_gb"]
+        harness.ensure_runtime(**ensure_kwargs)
         return harness.execute(code)
 
     if tool_name == "colab_sync_and_run":
         code = args.get("code")
         if not isinstance(code, str):
             raise ValueError("colab_sync_and_run には文字列の 'code' 引数が必要です。")
-        return harness.sync_and_run(
-            code=code,
-            upload_files=args.get("upload_files"),
-            download_files=args.get("download_files"),
-            accelerator=args.get("accelerator"),
-            shape=args.get("shape"),
-        )
+        sync_kwargs: Dict[str, Any] = {
+            "code": code,
+            "upload_files": args.get("upload_files"),
+            "download_files": args.get("download_files"),
+            "accelerator": args.get("accelerator"),
+            "shape": args.get("shape"),
+        }
+        if args.get("fallback_accelerators") is not None:
+            sync_kwargs["accelerators"] = args["fallback_accelerators"]
+        if args.get("min_vram_gb") is not None:
+            sync_kwargs["min_vram_gb"] = args["min_vram_gb"]
+        return harness.sync_and_run(**sync_kwargs)
 
     if tool_name == "colab_list_hardware_specs":
         return extract_tool_payload(harness.client.list_runtime_specs())

@@ -6,12 +6,13 @@ refresh, context-optimized code execution, and safe teardown for AI agents.
 """
 
 import datetime
+import json
 import os
 import sys
 import time
 import urllib.error
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..config import ColabConfig
 from ..jupyter_proxy import JupyterProxy
@@ -34,6 +35,46 @@ class ColabAgentHarness:
             "STATE_UNSPECIFIED",
         }
     )
+    _HW_PROBE_PREFIX = "__COLAB_HW_PROBE__:"
+    # 関数スコープに閉じ実行後に削除することで、カーネルのグローバル名前空間を汚さない
+    _HARDWARE_PROBE_CODE = """
+def __colab_hw_probe():
+    import json, shutil, subprocess
+    gpus = []
+    if shutil.which("nvidia-smi"):
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2:
+                    try:
+                        gpus.append({"name": parts[0], "vram_mib": int(float(parts[1]))})
+                    except ValueError:
+                        pass
+    ram_gb = 0.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    ram_gb = round(int(line.split()[1]) / (1024 * 1024), 2)
+                    break
+    except OSError:
+        pass
+    max_vram_mib = max((g["vram_mib"] for g in gpus), default=0)
+    print("__COLAB_HW_PROBE__:" + json.dumps({
+        "gpu_name": gpus[0]["name"] if gpus else "NONE",
+        "gpu_count": len(gpus),
+        "vram_mib": max_vram_mib,
+        "vram_gb": round(max_vram_mib / 1024.0, 2),
+        "ram_gb": ram_gb,
+        "gpus": gpus,
+    }))
+__colab_hw_probe()
+del __colab_hw_probe
+""".strip()
 
     def __init__(
         self,
@@ -61,7 +102,9 @@ class ColabAgentHarness:
         self.active_runtime: Optional[str] = None
         self.active_session: Optional[str] = None
         self.runtime_connection: Optional[Dict[str, Any]] = None
-        self._active_runtime_spec: Optional[Tuple[str, str, str]] = None
+        self.active_runtime_spec: Optional[Dict[str, str]] = None
+        self.last_hardware_probe: Optional[Dict[str, Any]] = None
+        self._probed_runtime: Optional[str] = None
         self._owns_runtime: bool = False
 
     def __enter__(self):
@@ -80,28 +123,88 @@ class ColabAgentHarness:
             return "VARIANT_TPU"
         return "VARIANT_GPU"
 
-    def _validate_runtime_spec(
-        self, variant: str, accelerator: str, shape: str
-    ) -> None:
-        """Checks eligibility against `list_runtime_specs` before provisioning."""
+    @classmethod
+    def _parse_accelerators(
+        cls,
+        accelerator: Optional[str],
+        accelerators: Optional[Sequence[str]],
+        default_accelerator: str,
+    ) -> List[str]:
+        """単一指定・カンマ区切り・シーケンスを優先順位付きの一意なリストへ正規化する。"""
+        raw_items: List[str] = []
+        if accelerator is not None and accelerators is not None:
+            raw_items.extend(str(accelerator).split(","))
+            for item in accelerators:
+                raw_items.extend(str(item).split(","))
+        elif accelerators is not None:
+            for item in accelerators:
+                raw_items.extend(str(item).split(","))
+        elif accelerator is not None:
+            raw_items.extend(str(accelerator).split(","))
+        else:
+            raw_items.extend(str(default_accelerator).split(","))
+
+        result: List[str] = []
+        seen: Set[str] = set()
+        for item in raw_items:
+            cleaned = item.strip().upper()
+            if not cleaned:
+                continue
+            normalized = "NONE" if cleaned == "CPU" else cleaned
+            if normalized not in seen:
+                seen.add(normalized)
+                result.append(normalized)
+        return result or ["NONE"]
+
+    @staticmethod
+    def _is_capacity_or_fallback_error(err: Exception) -> bool:
+        """容量不足・割当不可など次候補アクセラレータへフォールバックすべきエラーか判定する。
+
+        TimeoutError はサーバー側で確保完了済みの可能性があるため対象外（二重確保防止）。
+        """
+        msg = str(err).lower()
+        markers = (
+            "http 503",
+            "unavailable",
+            "resource_exhausted",
+            "failed_precondition",
+            "precondition check failed",
+            "capacity",
+            "not available",
+        )
+        return any(m in msg for m in markers)
+
+    def _fetch_eligible_specs(self) -> Optional[List[Dict[str, Any]]]:
+        """利用可能な runtimeSpecs 一覧を取得する（空なら None）。"""
         specs_raw = self.client.list_runtime_specs()
         payload = extract_tool_payload(specs_raw)
         specs = payload.get("runtimeSpecs", [])
         if not specs:
-            return
+            return None
+        return [entry.get("key", {}) for entry in specs if entry.get("eligible")]
 
-        eligible_specs = []
-        for entry in specs:
-            if not entry.get("eligible"):
-                continue
-            key = entry.get("key", {})
-            eligible_specs.append(key)
-            if (
-                key.get("variant") == variant
-                and key.get("accelerator", "").upper() == accelerator.upper()
-                and key.get("shape") == shape
-            ):
-                return
+    @staticmethod
+    def _matches_spec_key(
+        key: Dict[str, Any], variant: str, accelerator: str, shape: str
+    ) -> bool:
+        return (
+            key.get("variant") == variant
+            and key.get("accelerator", "").upper() == accelerator.upper()
+            and key.get("shape") == shape
+        )
+
+    def _validate_runtime_spec(
+        self, variant: str, accelerator: str, shape: str
+    ) -> None:
+        """Checks eligibility against `list_runtime_specs` before provisioning."""
+        eligible_specs = self._fetch_eligible_specs()
+        if eligible_specs is None:
+            return
+        if any(
+            self._matches_spec_key(k, variant, accelerator, shape)
+            for k in eligible_specs
+        ):
+            return
 
         available_desc = ", ".join(
             f"{k.get('variant')}/{k.get('accelerator')}/{k.get('shape')}"
@@ -129,71 +232,211 @@ class ColabAgentHarness:
             )
         return resolved
 
+    def probe_hardware(self, force: bool = False) -> Dict[str, Any]:
+        """接続中ランタイムの実 GPU 名・VRAM（GiB）・システム RAM を実測する（ランタイム単位でキャッシュ）。"""
+        if (
+            not force
+            and self.last_hardware_probe is not None
+            and self._probed_runtime == self.active_runtime
+        ):
+            return self.last_hardware_probe
+
+        res = self.execute(self._HARDWARE_PROBE_CODE)
+        if res.get("status") != "SUCCESS":
+            raise RuntimeError(f"Hardware probe execution failed: {res.get('error') or res}")
+
+        stdout = res.get("stdout") or res.get("output") or ""
+        for line in reversed(stdout.splitlines()):
+            if line.startswith(self._HW_PROBE_PREFIX):
+                data = json.loads(line[len(self._HW_PROBE_PREFIX) :])
+                self.last_hardware_probe = data
+                self._probed_runtime = self.active_runtime
+                return data
+        raise RuntimeError(f"Hardware probe output could not be parsed: {stdout[:200]}")
+
+    def _verify_min_vram(
+        self, min_vram_gb: float, teardown_on_mismatch: bool = True
+    ) -> Dict[str, Any]:
+        """実測 VRAM が min_vram_gb（GiB）を満たすか検証し、未達なら即切断して例外を送出する。"""
+        probe = self.probe_hardware()
+        actual_gb = float(probe.get("vram_gb", 0.0))
+        if actual_gb < min_vram_gb:
+            gpu_name = probe.get("gpu_name", "UNKNOWN")
+            if teardown_on_mismatch:
+                self.teardown()
+            raise RuntimeError(
+                f"Allocated GPU ({gpu_name}, {actual_gb} GB VRAM) is below "
+                f"required min_vram_gb={min_vram_gb} GB."
+            )
+        return probe
+
+    def _reset_probe_cache(self) -> None:
+        self.last_hardware_probe = None
+        self._probed_runtime = None
+
     def ensure_runtime(
         self,
         accelerator: Optional[str] = None,
         shape: str = "SHAPE_STANDARD",
         reuse_existing: bool = True,
+        accelerators: Optional[Sequence[str]] = None,
+        min_vram_gb: Optional[float] = None,
+        teardown_on_mismatch: bool = True,
     ) -> str:
-        """Finds an existing matching runtime or provisions a new one."""
-        target_acc = (accelerator or self.default_accelerator).upper()
-        variant = self._resolve_variant(target_acc)
-        normalized_acc = "NONE" if variant == "VARIANT_CPU" else target_acc
-        requested_spec: Tuple[str, str, str] = (variant, normalized_acc, shape)
+        """優先順位リストに従って既存ランタイムを再利用、またはフォールバック付きで新規確保する。"""
+        candidates = self._parse_accelerators(
+            accelerator, accelerators, self.default_accelerator
+        )
+        candidate_specs: List[Tuple[str, str]] = []
+        for acc in candidates:
+            variant = self._resolve_variant(acc)
+            normalized_acc = "NONE" if variant == "VARIANT_CPU" else acc
+            candidate_specs.append((variant, normalized_acc))
 
-        if (
-            reuse_existing
-            and self.active_runtime
-            and self._active_runtime_spec == requested_spec
-        ):
-            return self.active_runtime
+        rejected_runtimes: Set[str] = set()
 
+        # 0. reuse_existing=True かつ保持中の自ランタイムが候補と一致する場合は list_runtimes をスキップ
+        if reuse_existing and self.active_runtime and self.active_runtime_spec:
+            cur = self.active_runtime_spec
+            if cur.get("shape") == shape and any(
+                cur.get("variant") == v and cur.get("accelerator") == a
+                for v, a in candidate_specs
+            ):
+                if min_vram_gb is None:
+                    return self.active_runtime
+                probe = self.probe_hardware()
+                actual_gb = float(probe.get("vram_gb", 0.0))
+                if actual_gb >= min_vram_gb:
+                    return self.active_runtime
+                if not self._owns_runtime:
+                    skipped_name = self.active_runtime
+                    sys.stderr.write(
+                        f"[ColabAgentHarness] Existing unowned runtime {skipped_name} "
+                        f"({probe.get('gpu_name', 'UNKNOWN')}, {actual_gb} GB VRAM) is below "
+                        f"min_vram_gb={min_vram_gb}; skipping without deleting.\n"
+                    )
+                    sys.stderr.flush()
+                    rejected_runtimes.add(skipped_name)
+                    self.teardown()
+                else:
+                    self._verify_min_vram(min_vram_gb, teardown_on_mismatch)
+
+        # 1. 既存ランタイムの再利用（候補の優先順位に従って探索）
         if reuse_existing:
             runtimes_resp = self.client.list_runtimes()
             payload = extract_tool_payload(runtimes_resp)
             runtimes = payload.get("runtimes", [])
-            for rt in runtimes:
-                state = str(rt.get("state") or "").upper()
-                if state in self.UNHEALTHY_STATES:
-                    continue
-                spec = rt.get("runtimeSpec", {})
-                rt_acc = spec.get("accelerator", "").upper()
-                rt_var = spec.get("variant", "")
-                rt_shape = spec.get("shape", "SHAPE_STANDARD")
-                # shape が一致する場合のみ既存ランタイムを再利用し、メモリ不足を防ぐ
-                if rt_shape == shape and (
-                    (variant == "VARIANT_CPU" and rt_var == "VARIANT_CPU")
-                    or (rt_var == variant and rt_acc == normalized_acc)
-                ):
+            for variant, normalized_acc in candidate_specs:
+                for rt in runtimes:
                     rt_name = rt["name"]
-                    # 既に保持中の自己作成ランタイムと一致する場合は所有権フラグを上書きしない
-                    if rt_name != self.active_runtime:
-                        self._owns_runtime = False
-                    self.active_runtime = rt_name
-                    self.runtime_connection = rt.get("connectionInfo")
-                    self._active_runtime_spec = requested_spec
-                    return self.active_runtime
+                    if rt_name in rejected_runtimes:
+                        continue
+                    state = str(rt.get("state") or "").upper()
+                    if state in self.UNHEALTHY_STATES:
+                        continue
+                    spec = rt.get("runtimeSpec", {})
+                    rt_acc = spec.get("accelerator", "").upper()
+                    rt_var = spec.get("variant", "")
+                    rt_shape = spec.get("shape", "SHAPE_STANDARD")
+                    # shape が一致する場合のみ既存ランタイムを再利用し、メモリ不足を防ぐ
+                    if rt_shape == shape and (
+                        (variant == "VARIANT_CPU" and rt_var == "VARIANT_CPU")
+                        or (rt_var == variant and rt_acc == normalized_acc)
+                    ):
+                        is_same = rt_name == self.active_runtime
+                        # 既に保持中の自己作成ランタイムと一致する場合は所有権フラグを上書きしない
+                        if not is_same:
+                            self._owns_runtime = False
+                            self._reset_probe_cache()
+                        self.active_runtime = rt_name
+                        self.runtime_connection = rt.get("connectionInfo")
+                        self.active_runtime_spec = {
+                            "variant": rt_var,
+                            "accelerator": rt_acc or normalized_acc,
+                            "shape": rt_shape,
+                        }
+                        if min_vram_gb is not None:
+                            probe = self.probe_hardware()
+                            actual_gb = float(probe.get("vram_gb", 0.0))
+                            if actual_gb < min_vram_gb:
+                                if not self._owns_runtime:
+                                    sys.stderr.write(
+                                        f"[ColabAgentHarness] Existing unowned runtime {rt_name} "
+                                        f"({probe.get('gpu_name', 'UNKNOWN')}, {actual_gb} GB VRAM) is below "
+                                        f"min_vram_gb={min_vram_gb}; skipping without deleting.\n"
+                                    )
+                                    sys.stderr.flush()
+                                    rejected_runtimes.add(rt_name)
+                                    self.teardown()
+                                    continue
+                                self._verify_min_vram(min_vram_gb, teardown_on_mismatch)
+                        return self.active_runtime
 
-        if self.validate_spec:
-            self._validate_runtime_spec(variant, normalized_acc, shape)
+        # 2. 新規プロビジョニング前の適格性チェック
+        eligible_specs = self._fetch_eligible_specs() if self.validate_spec else None
+        provision_targets: List[Tuple[str, str]] = []
+        for variant, normalized_acc in candidate_specs:
+            if eligible_specs is not None and not any(
+                self._matches_spec_key(k, variant, normalized_acc, shape)
+                for k in eligible_specs
+            ):
+                continue
+            provision_targets.append((variant, normalized_acc))
 
-        spec = {
-            "variant": variant,
-            "accelerator": normalized_acc,
-            "shape": shape,
-        }
-        res = self.client.create_runtime(spec=spec)
-        rt_data = extract_tool_payload(res)
-        if "runtime" in rt_data and isinstance(rt_data["runtime"], dict):
-            rt_data = rt_data["runtime"]
+        if eligible_specs is not None and not provision_targets:
+            available_desc = ", ".join(
+                f"{k.get('variant')}/{k.get('accelerator')}/{k.get('shape')}"
+                for k in eligible_specs
+            )
+            requested_desc = ", ".join(f"{v}/{a}/{shape}" for v, a in candidate_specs)
+            raise ValueError(
+                f"Requested runtime spec ({requested_desc}) is not eligible "
+                f"for your subscription. Eligible specs: [{available_desc}]"
+            )
 
-        self.active_runtime = rt_data.get("name")
-        self.runtime_connection = rt_data.get("connectionInfo")
-        if not self.active_runtime:
-            raise RuntimeError(f"Failed to obtain runtime name from response: {res}")
-        self._active_runtime_spec = requested_spec
-        self._owns_runtime = True
-        return self.active_runtime
+        # 3. 候補順にフォールバックしながら create_runtime を試行
+        errors: List[str] = []
+        for idx, (variant, normalized_acc) in enumerate(provision_targets):
+            spec = {
+                "variant": variant,
+                "accelerator": normalized_acc,
+                "shape": shape,
+            }
+            try:
+                res = self.client.create_runtime(spec=spec)
+            except RuntimeError as e:
+                errors.append(f"{normalized_acc}: {e}")
+                has_next = idx + 1 < len(provision_targets)
+                if has_next and self._is_capacity_or_fallback_error(e):
+                    next_acc = provision_targets[idx + 1][1]
+                    sys.stderr.write(
+                        f"[ColabAgentHarness] {normalized_acc} unavailable, "
+                        f"falling back to {next_acc}...\n"
+                    )
+                    sys.stderr.flush()
+                    continue
+                raise
+
+            rt_data = extract_tool_payload(res)
+            if "runtime" in rt_data and isinstance(rt_data["runtime"], dict):
+                rt_data = rt_data["runtime"]
+
+            self.active_runtime = rt_data.get("name")
+            self.runtime_connection = rt_data.get("connectionInfo")
+            if not self.active_runtime:
+                raise RuntimeError(f"Failed to obtain runtime name from response: {res}")
+            self.active_runtime_spec = spec
+            self._owns_runtime = True
+            self._reset_probe_cache()
+
+            if min_vram_gb is not None:
+                # 新規確保直後の VRAM 未達は容量エラーではないためフォールバックせず即検証・切断する
+                self._verify_min_vram(min_vram_gb, teardown_on_mismatch)
+            return self.active_runtime
+
+        raise RuntimeError(
+            "All candidate accelerators failed to provision: " + "; ".join(errors)
+        )
 
     @staticmethod
     def _is_transient_error(err: Exception) -> bool:
@@ -304,6 +547,8 @@ class ColabAgentHarness:
         download_files: Optional[Dict[str, str]] = None,
         accelerator: Optional[str] = None,
         shape: Optional[str] = None,
+        accelerators: Optional[Sequence[str]] = None,
+        min_vram_gb: Optional[float] = None,
     ) -> Dict[str, Any]:
         """End-to-end agent task: upload dependencies, run code, and retrieve outputs.
 
@@ -311,8 +556,10 @@ class ColabAgentHarness:
             code: Python code to run
             upload_files: {local_path: remote_path_in_content}
             download_files: {remote_path_in_content: local_path}
-            accelerator: Optional accelerator override (e.g. T4, L4, A100, NONE)
+            accelerator: Optional accelerator override (single or comma-separated fallback list)
             shape: Optional RAM shape override (SHAPE_STANDARD / SHAPE_HIGHMEM)
+            accelerators: Optional prioritized list of fallback accelerators
+            min_vram_gb: Optional minimum GPU VRAM (nvidia-smi actual GiB)
         """
         validated_uploads: Dict[str, str] = {}
         if upload_files:
@@ -324,10 +571,17 @@ class ColabAgentHarness:
             for remote_p, local_p in download_files.items():
                 validated_downloads[remote_p] = self._validate_local_path(local_p)
 
-        if accelerator is not None or shape is not None:
+        if (
+            accelerator is not None
+            or accelerators is not None
+            or shape is not None
+            or min_vram_gb is not None
+        ):
             self.ensure_runtime(
                 accelerator=accelerator,
                 shape=shape or "SHAPE_STANDARD",
+                accelerators=accelerators,
+                min_vram_gb=min_vram_gb,
             )
         elif not self.active_runtime:
             self.ensure_runtime()
@@ -394,7 +648,8 @@ class ColabAgentHarness:
                 skipped_unowned_runtime = True
                 self.active_runtime = None
                 self.runtime_connection = None
-                self._active_runtime_spec = None
+                self.active_runtime_spec = None
+                self._reset_probe_cache()
                 self._owns_runtime = False
             else:
                 last_err = None
@@ -403,7 +658,8 @@ class ColabAgentHarness:
                         self.client.delete_runtime(rt_name, allow_missing=True)
                         self.active_runtime = None
                         self.runtime_connection = None
-                        self._active_runtime_spec = None
+                        self.active_runtime_spec = None
+                        self._reset_probe_cache()
                         self._owns_runtime = False
                         runtime_deleted = True
                         last_err = None

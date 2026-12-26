@@ -95,30 +95,47 @@ def cmd_runtimes_get(args):
 
 
 def cmd_runtimes_create(args):
-    """Creates a new runtime."""
+    """Creates a new runtime (supports comma-separated fallback accelerators)."""
+    from .agent.runner import ColabAgentHarness
+
     client = get_client()
-    variant = "VARIANT_CPU"
-    accelerator = "NONE"
+    shape = f"SHAPE_{args.shape.upper()}" if args.shape else "SHAPE_STANDARD"
 
     if args.gpu:
-        variant = "VARIANT_GPU"
-        accelerator = args.gpu.upper()
+        accs = ColabAgentHarness._parse_accelerators(args.gpu, None, "T4")
+        targets = [("VARIANT_GPU", acc) for acc in accs]
     elif args.tpu:
-        variant = "VARIANT_TPU"
-        accelerator = args.tpu.upper()
+        accs = ColabAgentHarness._parse_accelerators(args.tpu, None, "V5E1")
+        targets = [("VARIANT_TPU", acc) for acc in accs]
+    else:
+        targets = [("VARIANT_CPU", "NONE")]
 
-    shape = f"SHAPE_{args.shape.upper()}" if args.shape else "SHAPE_STANDARD"
-    spec = {
-        "variant": variant,
-        "accelerator": accelerator,
-        "shape": shape
-    }
-    print(
-        f"Provisioning Colab runtime ({variant}, {accelerator}, {shape})...",
-        file=sys.stderr,
-    )
-    res = client.create_runtime(spec=spec, runtime_id=args.id)
-    _print_json(res, show_secrets=getattr(args, "show_secrets", False))
+    for idx, (variant, accelerator) in enumerate(targets):
+        spec = {
+            "variant": variant,
+            "accelerator": accelerator,
+            "shape": shape,
+        }
+        print(
+            f"Provisioning Colab runtime ({variant}, {accelerator}, {shape})...",
+            file=sys.stderr,
+        )
+        try:
+            res = client.create_runtime(spec=spec, runtime_id=args.id)
+            _print_json(res, show_secrets=getattr(args, "show_secrets", False))
+            return
+        except RuntimeError as e:
+            if (
+                idx + 1 < len(targets)
+                and ColabAgentHarness._is_capacity_or_fallback_error(e)
+            ):
+                next_acc = targets[idx + 1][1]
+                print(
+                    f"[colab-cli] {accelerator} unavailable, falling back to {next_acc}...",
+                    file=sys.stderr,
+                )
+                continue
+            raise
 
 
 def cmd_runtimes_delete(args):
@@ -252,14 +269,24 @@ def cmd_agent_run(args):
         accelerator = "T4"
     shape = f"SHAPE_{args.shape.upper()}" if getattr(args, "shape", None) else "SHAPE_STANDARD"
     timeout = _resolve_timeout(args)
+    default_acc = accelerator.split(",")[0].strip() or "T4"
+    min_vram_raw = getattr(args, "min_vram_gb", None)
+    min_vram_gb = (
+        float(min_vram_raw)
+        if isinstance(min_vram_raw, (int, float)) and not isinstance(min_vram_raw, bool)
+        else None
+    )
 
     with ColabAgentHarness(
         auto_teardown=args.teardown,
-        default_accelerator=accelerator,
+        default_accelerator=default_acc,
         validate_spec=getattr(args, "validate_spec", False),
         timeout=timeout,
     ) as harness:
-        harness.ensure_runtime(accelerator=accelerator, shape=shape)
+        ensure_kwargs = {"accelerator": accelerator, "shape": shape}
+        if min_vram_gb is not None:
+            ensure_kwargs["min_vram_gb"] = min_vram_gb
+        harness.ensure_runtime(**ensure_kwargs)
         res = harness.execute(code)
         _print_json(res, show_secrets=False)
 
@@ -320,8 +347,14 @@ def main():
 
     rt_create = rt_sub.add_parser("create", help="Create a runtime")
     rt_hw = rt_create.add_mutually_exclusive_group()
-    rt_hw.add_argument("--gpu", help="GPU accelerator (e.g. T4, A100, H100)")
-    rt_hw.add_argument("--tpu", help="TPU accelerator (e.g. V5E1, V6E1)")
+    rt_hw.add_argument(
+        "--gpu",
+        help="GPU accelerator or comma-separated fallback list (e.g. G4,A100,L4,T4)",
+    )
+    rt_hw.add_argument(
+        "--tpu",
+        help="TPU accelerator or comma-separated fallback list (e.g. V6E1,V5E1)",
+    )
     rt_create.add_argument("--shape", choices=["standard", "highmem"], default="standard", help="Memory shape")
     rt_create.add_argument("--id", help="Optional custom runtime ID")
     rt_create.add_argument("--show-secrets", action="store_true", help="接続トークン等の機密値をマスクせず表示する")
@@ -393,9 +426,25 @@ def main():
     ag_run.add_argument("-f", "--file", help="Python script file")
     ag_hw = ag_run.add_mutually_exclusive_group()
     ag_hw.add_argument("--cpu", action="store_true", help="CPU 専用ランタイムを使用する")
-    ag_hw.add_argument("--gpu", default=None, help="Target GPU accelerator (T4, L4, G4, A100, H100; 既定は T4)")
-    ag_hw.add_argument("--tpu", help="Target TPU accelerator (e.g. V5E1, V6E1)")
+    ag_hw.add_argument(
+        "--gpu",
+        default=None,
+        help="Target GPU or comma-separated fallback list (e.g. G4,A100,L4,T4; default: T4)",
+    )
+    ag_hw.add_argument(
+        "--tpu",
+        help="Target TPU or comma-separated fallback list (e.g. V6E1,V5E1)",
+    )
     ag_run.add_argument("--shape", choices=["standard", "highmem"], default="standard", help="Memory shape")
+    ag_run.add_argument(
+        "--min-vram-gb",
+        type=float,
+        default=None,
+        help=(
+            "Minimum required GPU VRAM in nvidia-smi actual GiB "
+            "(e.g. ~20 for L4, ~48 for A100-80GB; auto-teardowns owned runtime if unmet)"
+        ),
+    )
     ag_run.add_argument("--validate-spec", action="store_true", help="Pre-check eligibility via list_runtime_specs")
     ag_run.add_argument("--teardown", action="store_true", help="Auto-teardown runtime after execution")
     ag_run.add_argument(

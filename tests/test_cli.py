@@ -212,6 +212,71 @@ class TestColabCLI(unittest.TestCase):
             cli.main()
             self.assertEqual(mock_harness_cls.call_args.kwargs["timeout"], 45)
 
+    @patch("colab_mcp.cli.get_client")
+    def test_runtimes_create_fallback_on_503_stderr_and_json_stdout(self, mock_get_client):
+        mock_client = MagicMock()
+        mock_client.create_runtime.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            {"result": {"structuredContent": {"name": "runtimes/a100-1"}}},
+        ]
+        mock_get_client.return_value = mock_client
+
+        args = MagicMock(
+            gpu="G4,A100,L4",
+            tpu=None,
+            shape="highmem",
+            id=None,
+            show_secrets=False,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", err):
+            cli.cmd_runtimes_create(args)
+
+        self.assertEqual(mock_client.create_runtime.call_count, 2)
+        self.assertEqual(
+            mock_client.create_runtime.call_args_list[0].kwargs["spec"]["accelerator"], "G4"
+        )
+        self.assertEqual(
+            mock_client.create_runtime.call_args_list[1].kwargs["spec"]["accelerator"], "A100"
+        )
+        self.assertIn("falling back to A100", err.getvalue())
+        self.assertEqual(
+            json.loads(out.getvalue())["result"]["structuredContent"]["name"],
+            "runtimes/a100-1",
+        )
+
+    def test_agent_run_passes_fallback_list_and_min_vram_gb(self):
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "colab-cli",
+                    "agent",
+                    "run",
+                    "-c",
+                    "print(1)",
+                    "--gpu",
+                    "G4,A100",
+                    "--shape",
+                    "highmem",
+                    "--min-vram-gb",
+                    "48",
+                ],
+            ),
+            patch("colab_mcp.agent.runner.ColabAgentHarness") as mock_harness_cls,
+            patch("sys.stdout", new=io.StringIO()),
+        ):
+            mock_harness = mock_harness_cls.return_value.__enter__.return_value
+            mock_harness.execute.return_value = {"status": "SUCCESS", "output": "ok"}
+            cli.main()
+            self.assertEqual(mock_harness_cls.call_args.kwargs["default_accelerator"], "G4")
+            mock_harness.ensure_runtime.assert_called_once_with(
+                accelerator="G4,A100",
+                shape="SHAPE_HIGHMEM",
+                min_vram_gb=48.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
