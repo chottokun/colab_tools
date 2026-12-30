@@ -46,7 +46,7 @@ def classify_url_error_phase(err: urllib.error.URLError) -> FailurePhase:
         for marker in ("broken pipe", "connection reset", "read timed out", "read timeout")
     ):
         return "maybe_sent"
-    return "not_sent"
+    return "maybe_sent"
 
 
 def request_with_auth_retry(

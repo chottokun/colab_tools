@@ -9,7 +9,11 @@ import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
 
-from colab_mcp._http import HTTPStatusError, request_with_auth_retry
+from colab_mcp._http import (
+    HTTPStatusError,
+    classify_url_error_phase,
+    request_with_auth_retry,
+)
 from colab_mcp.agent.context import ContextOptimizer
 from colab_mcp.agent.runner import ColabAgentHarness
 from colab_mcp.agent.tools import (
@@ -1076,6 +1080,41 @@ class TestColabAgent(unittest.TestCase):
             self.assertEqual(res_closed["attempts"], 1)
             self.assertFalse(res_closed["retryable"])
             self.assertIs(res_closed["probe_result"], expected_probe_res)
+            self.assertEqual(mock_exec.call_count, 1)
+
+    @patch("time.sleep", return_value=None)
+    @patch("urllib.request.urlopen")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_unknown_url_error_defaults_to_maybe_sent_fail_closed(
+        self, mock_exec, mock_create_sess, mock_urlopen, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+
+        for err in (
+            urllib.error.URLError("unknown transport error"),
+            urllib.error.URLError(OSError(99, "unknown")),
+        ):
+            self.assertEqual(classify_url_error_phase(err), "maybe_sent")
+
+            mock_urlopen.side_effect = err
+            with self.assertRaises(TransportError) as ctx:
+                request_with_auth_retry(
+                    "https://colaboratory.googleapis.com/mcp", method="POST"
+                )
+            self.assertEqual(ctx.exception.phase, "maybe_sent")
+
+            mock_exec.reset_mock()
+            mock_exec.side_effect = err
+            res = harness.execute("print('mutate')", idempotent=False)
+            self.assertEqual(res["status"], "UNKNOWN")
+            self.assertEqual(res["failure_phase"], "maybe_sent")
+            self.assertEqual(res["attempts"], 1)
+            self.assertFalse(res["retryable"])
             self.assertEqual(mock_exec.call_count, 1)
 
 
