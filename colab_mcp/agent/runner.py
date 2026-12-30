@@ -5,16 +5,21 @@ eligibility checks, auto-provisioning (CPU/GPU/TPU), automatic proxy token
 refresh, context-optimized code execution, and safe teardown for AI agents.
 """
 
+from dataclasses import asdict
 import datetime
+import http.client
+import inspect
 import json
 import os
 import sys
 import time
 import urllib.error
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from .._http import HTTPStatusError, classify_url_error_phase
 from ..config import ColabConfig
+from ..errors import FailurePhase, TransportError
 from ..jupyter_proxy import JupyterProxy
 from ..mcp_client import ColabMCPClient, extract_tool_payload
 from .context import ContextOptimizer
@@ -241,7 +246,7 @@ del __colab_hw_probe
         ):
             return self.last_hardware_probe
 
-        res = self.execute(self._HARDWARE_PROBE_CODE)
+        res = self.execute(self._HARDWARE_PROBE_CODE, idempotent=True)
         if res.get("status") != "SUCCESS":
             raise RuntimeError(f"Hardware probe execution failed: {res.get('error') or res}")
 
@@ -438,9 +443,143 @@ del __colab_hw_probe
             "All candidate accelerators failed to provision: " + "; ".join(errors)
         )
 
+    _UNEXECUTED_MARKERS = (
+        "not executed",
+        "not_executed",
+        "before execution",
+        "did not execute",
+        "未実行",
+    )
+
+    @classmethod
+    def _is_explicitly_unexecuted(cls, text: str) -> bool:
+        """応答本文やエラー文に『未実行』の明示が含まれているか判定する。"""
+        lower = text.lower()
+        return any(marker in lower for marker in cls._UNEXECUTED_MARKERS)
+
+    @classmethod
+    def _classify_execute_error(
+        cls, err: Exception
+    ) -> Tuple[FailurePhase, bool, Optional[int], bool]:
+        """例外を (phase, explicitly_unexecuted, http_status, is_transient) へ分類する。"""
+        if isinstance(err, HTTPStatusError):
+            code = err.code
+            if code == 401:
+                return ("not_sent", True, 401, True)
+            explicit_unexec = cls._is_explicitly_unexecuted(f"{err.body} {err}")
+            is_transient = code == 429 or code >= 500
+            return ("server_error", explicit_unexec, code, is_transient)
+        if isinstance(err, TransportError):
+            is_transient = True
+            if err.phase == "server_error" and err.http_status is not None:
+                is_transient = err.http_status == 429 or err.http_status >= 500
+            explicit_unexec = (
+                True
+                if err.phase == "not_sent"
+                else (
+                    err.phase == "server_error"
+                    and cls._is_explicitly_unexecuted(str(err))
+                )
+            )
+            return (err.phase, explicit_unexec, err.http_status, is_transient)
+        if isinstance(err, urllib.error.HTTPError):
+            code = err.code
+            if code == 401:
+                return ("not_sent", True, 401, True)
+            body_text = ""
+            if getattr(err, "fp", None) is not None:
+                try:
+                    raw = err.read()
+                    if isinstance(raw, bytes):
+                        body_text = raw.decode("utf-8", errors="replace")
+                    elif isinstance(raw, str):
+                        body_text = raw
+                except Exception:
+                    body_text = ""
+            explicit_unexec = cls._is_explicitly_unexecuted(f"{body_text} {err}")
+            is_transient = code == 429 or code >= 500
+            return ("server_error", explicit_unexec, code, is_transient)
+        if isinstance(
+            err,
+            (
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                ConnectionResetError,
+            ),
+        ):
+            return ("response_partial", False, None, True)
+        if isinstance(err, (TimeoutError, BrokenPipeError)):
+            return ("maybe_sent", False, None, True)
+        if isinstance(err, urllib.error.URLError):
+            phase = classify_url_error_phase(err)
+            return (phase, phase == "not_sent", None, True)
+
+        msg = str(err).lower()
+        if "http 401" in msg:
+            return ("not_sent", True, 401, True)
+        if any(
+            m in msg
+            for m in (
+                "incompleteread",
+                "incomplete read",
+                "remote disconnected",
+                "connection reset",
+            )
+        ):
+            return ("response_partial", False, None, True)
+        if any(
+            m in msg
+            for m in (
+                "timed out",
+                "deadline_exceeded",
+                "deadline exceeded",
+                "broken pipe",
+            )
+        ):
+            return ("maybe_sent", False, None, True)
+        if any(
+            m in msg
+            for m in (
+                "unavailable",
+                "resource_exhausted",
+                "http 429",
+                "http 500",
+                "http 502",
+                "http 503",
+                "http 504",
+            )
+        ):
+            return ("server_error", cls._is_explicitly_unexecuted(str(err)), None, True)
+        return ("server_error", False, None, False)
+
     @staticmethod
-    def _is_transient_error(err: Exception) -> bool:
+    def _invoke_probe(
+        probe: Callable[..., Optional[bool]], exec_id: str
+    ) -> Optional[bool]:
+        """0 引数 `probe()` と 1 引数 `probe(exec_id)` の両シグネチャに対応する。"""
+        sig = inspect.signature(probe)
+        params = list(sig.parameters.values())
+        accepts_arg = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params
+        )
+        if accepts_arg:
+            return probe(exec_id)
+        return probe()
+
+    @classmethod
+    def _is_transient_error(cls, err: Exception) -> bool:
         """一時的なサーバー障害・レート制限・タイムアウト等のリトライ対象エラーか判定する。"""
+        if isinstance(err, TransportError):
+            if err.phase in ("not_sent", "maybe_sent", "response_partial"):
+                return True
+            if err.http_status is not None:
+                return err.http_status in (401, 429) or err.http_status >= 500
         if isinstance(err, TimeoutError):
             return True
         if isinstance(err, urllib.error.URLError) and not isinstance(
@@ -487,8 +626,14 @@ del __colab_hw_probe
 
         raise RuntimeError("セッション作成のリトライ回数を超過しました。")
 
-    def execute(self, code: str, timeout_retries: int = 2) -> Dict[str, Any]:
-        """Executes code in the agent's session with context optimization & resumable retry."""
+    def execute(
+        self,
+        code: str,
+        timeout_retries: int = 2,
+        idempotent: bool = False,
+        probe: Optional[Callable[..., Optional[bool]]] = None,
+    ) -> Dict[str, Any]:
+        """Executes code in the agent's session with typed failure handling and idempotency guard."""
         exec_id = str(uuid.uuid4())
         try:
             session = self.ensure_session()
@@ -499,32 +644,111 @@ del __colab_hw_probe
                 "error": {"name": type(e).__name__, "value": str(e), "traceback": []},
                 "output": "",
                 "output_truncated": False,
+                "attempts": 0,
+                "failure_phase": "not_sent",
+                "retryable": self._is_transient_error(e),
+                "probe_result": None,
             }
 
-        for attempt in range(timeout_retries + 1):
+        attempts = 0
+        retry_count = 0
+        probe_used = False
+        probe_result: Optional[bool] = None
+
+        def _error_result(
+            status: str,
+            err: Exception,
+            phase: FailurePhase,
+            retryable: bool,
+        ) -> Dict[str, Any]:
+            err_dict: Dict[str, Any] = {
+                "name": type(err).__name__,
+                "value": str(err),
+                "traceback": [],
+            }
+            if phase == "response_partial":
+                if isinstance(err, TransportError):
+                    partial_bytes = err.partial_bytes
+                else:
+                    partial_bytes = len(getattr(err, "partial", None) or b"")
+                err_dict["partial_bytes"] = partial_bytes
+            return {
+                "status": status,
+                "execution_id": exec_id,
+                "error": err_dict,
+                "output": "",
+                "output_truncated": False,
+                "attempts": attempts,
+                "failure_phase": phase,
+                "retryable": retryable,
+                "probe_result": probe_result,
+            }
+
+        while True:
+            attempts += 1
             try:
                 raw_res = self.client.execute_code(
                     code=code, session=session, execution_id=exec_id
                 )
-                return ContextOptimizer.format_execution_result(raw_res)
-            except (RuntimeError, TimeoutError, urllib.error.URLError) as e:
-                if self._is_transient_error(e) and attempt < timeout_retries:
-                    time.sleep(min(2 ** (attempt + 1), 8))
-                    continue  # 同一 execution_id で再接続・再試行する
-                return {
-                    "status": "ERROR",
-                    "execution_id": exec_id,
-                    "error": {"name": type(e).__name__, "value": str(e), "traceback": []},
-                    "output": "",
-                    "output_truncated": False,
-                }
-        return {
-            "status": "ERROR",
-            "execution_id": exec_id,
-            "error": {"name": "TimeoutError", "value": "Execution retries exhausted.", "traceback": []},
-            "output": "",
-            "output_truncated": False,
-        }
+                formatted = ContextOptimizer.format_execution_result(raw_res)
+                formatted["execution_id"] = formatted.get("execution_id") or exec_id
+                formatted["attempts"] = attempts
+                formatted["failure_phase"] = None
+                formatted["retryable"] = False
+                formatted["probe_result"] = probe_result
+                return formatted
+            except (
+                RuntimeError,
+                TimeoutError,
+                urllib.error.URLError,
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                ConnectionResetError,
+                BrokenPipeError,
+            ) as e:
+                phase, explicitly_unexecuted, http_status, is_transient = (
+                    self._classify_execute_error(e)
+                )
+
+                if phase == "not_sent":
+                    if http_status == 401 and not self.client._explicit_token:
+                        self.client._resolve_token(force_refresh=True)
+                    if retry_count < timeout_retries:
+                        retry_count += 1
+                        time.sleep(min(2 ** retry_count, 8))
+                        continue
+                    return _error_result("ERROR", e, "not_sent", True)
+
+                if phase == "server_error" and not is_transient:
+                    return _error_result("ERROR", e, "server_error", False)
+
+                if idempotent:
+                    if retry_count < timeout_retries:
+                        retry_count += 1
+                        time.sleep(min(2 ** retry_count, 8))
+                        continue
+                    final_status = "ERROR" if explicitly_unexecuted else "UNKNOWN"
+                    return _error_result(final_status, e, phase, True)
+
+                if probe is not None and not probe_used:
+                    try:
+                        verdict = self._invoke_probe(probe, exec_id)
+                    except Exception:
+                        probe_result = None
+                        return _error_result("UNKNOWN", e, phase, False)
+                    if verdict is False:
+                        probe_result = False
+                        probe_used = True
+                        # 中断済み試行との衝突を避けるため新規 execution_id を発行して 1 回だけ再送する
+                        exec_id = str(uuid.uuid4())
+                        continue
+                    probe_result = verdict if isinstance(verdict, bool) else None
+                    return _error_result("UNKNOWN", e, phase, False)
+
+                if phase == "server_error" and explicitly_unexecuted:
+                    return _error_result("ERROR", e, "server_error", True)
+
+                return _error_result("UNKNOWN", e, phase, False)
 
     def _transfer_with_token_retry(self, transfer_fn) -> Any:
         """プロキシトークンの期限切れ（HTTP 401/403）時に 1 回だけトークン更新して再試行する。"""
@@ -599,14 +823,17 @@ del __colab_hw_probe
         exec_result = self.execute(code)
 
         # 3. ストリーミング形式でリモートファイルをダウンロード
+        download_receipts: List[Dict[str, Any]] = []
         if validated_downloads:
             for remote_p, local_p in validated_downloads.items():
-                self._transfer_with_token_retry(
-                    lambda url, tok, rp=remote_p, lp=local_p: JupyterProxy.download_file_to_path(
+                receipt = self._transfer_with_token_retry(
+                    lambda url, tok, rp=remote_p, lp=local_p: JupyterProxy.download_file_to_path_detailed(
                         url, tok, rp, lp, timeout=self.timeout
                     )
                 )
+                download_receipts.append(asdict(receipt))
 
+        exec_result["downloads"] = download_receipts
         return exec_result
 
     def teardown(

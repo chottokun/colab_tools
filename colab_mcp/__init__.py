@@ -10,8 +10,18 @@ Provides:
 from .agent.runner import ColabAgentHarness
 from .api import ColabRESTClient
 from .config import ColabConfig
-from .jupyter_proxy import JupyterProxy
+from .errors import ChecksumMismatchError, TransportError
+from .jupyter_proxy import JupyterProxy, TransferReceipt
 from .mcp_client import ColabMCPClient
 
 __version__ = "0.1.0"
-__all__ = ["ColabConfig", "ColabMCPClient", "ColabRESTClient", "JupyterProxy", "ColabAgentHarness"]
+__all__ = [
+    "ColabConfig",
+    "ColabMCPClient",
+    "ColabRESTClient",
+    "JupyterProxy",
+    "TransferReceipt",
+    "TransportError",
+    "ChecksumMismatchError",
+    "ColabAgentHarness",
+]

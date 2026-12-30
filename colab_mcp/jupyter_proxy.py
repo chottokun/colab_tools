@@ -9,6 +9,9 @@ Complies with Colab Jupyter Contents API rules:
 """
 
 import base64
+from dataclasses import dataclass
+import hashlib
+import http.client
 import json
 import os
 import tempfile
@@ -18,6 +21,21 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 from .config import ColabConfig
+from .errors import ChecksumMismatchError, TransportError
+
+
+@dataclass(frozen=True)
+class TransferReceipt:
+    """Immutable receipt describing a completed streaming file transfer."""
+
+    remote_path: str
+    local_path: str
+    bytes: int
+    md5: str
+    expected_md5: Optional[str] = None
+    md5_verified: bool = False
+    byte_range: Optional[str] = None
+    content_length: Optional[int] = None
 
 
 class JupyterProxy:
@@ -129,6 +147,18 @@ class JupyterProxy:
                     f"Chunked upload failed at chunk {chunk_num} [HTTP {e.code}]: {err}"
                 ) from e
             raise RuntimeError(f"File upload failed [HTTP {e.code}]: {err}") from e
+        except (
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+            ConnectionResetError,
+        ) as e:
+            partial = len(getattr(e, "partial", None) or b"")
+            target = f"chunk {chunk_num}" if chunk_num is not None else "file upload"
+            raise TransportError(
+                f"Incomplete response during {target} ({partial} partial bytes): {e}",
+                phase="response_partial",
+                partial_bytes=partial,
+            ) from e
 
     @classmethod
     def upload_file(
@@ -210,6 +240,90 @@ class JupyterProxy:
             return last_resp
 
     @classmethod
+    def upload_file_path_detailed(
+        cls,
+        runtime_url: str,
+        proxy_token: str,
+        local_path: str,
+        remote_path: str,
+        create_parents: bool = True,
+        chunk_size: int = DEFAULT_CHUNK_SIZE_BYTES,
+        timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
+    ) -> TransferReceipt:
+        """ローカルファイルをチャンク単位でストリーミング送信し、送信前ファイルの md5 を TransferReceipt で返す。
+
+        注: サーバ側着弾検証そのものは範囲外（md5_verified は常に False）。
+        """
+        url = cls._prepare_upload_url(
+            runtime_url, proxy_token, remote_path, create_parents, timeout
+        )
+        total_len = os.path.getsize(local_path)
+        hasher = hashlib.md5(usedforsecurity=False)
+        total_bytes = 0
+
+        with open(local_path, "rb") as f:
+            if total_len <= chunk_size:
+                piece = f.read()
+                hasher.update(piece)
+                total_bytes += len(piece)
+                cls._put_file_chunk(url, proxy_token, piece, None, timeout)
+            else:
+                offset = 0
+                chunk_idx = 1
+                while offset < total_len:
+                    piece = f.read(chunk_size)
+                    if not piece:
+                        break
+                    hasher.update(piece)
+                    total_bytes += len(piece)
+                    end = offset + len(piece)
+                    is_last = end >= total_len
+                    chunk_num = -1 if is_last else chunk_idx
+                    cls._put_file_chunk(url, proxy_token, piece, chunk_num, timeout)
+                    offset = end
+                    chunk_idx += 1
+
+        return TransferReceipt(
+            remote_path=remote_path,
+            local_path=local_path,
+            bytes=total_bytes,
+            md5=hasher.hexdigest(),
+            expected_md5=None,
+            md5_verified=False,
+            byte_range=None,
+            content_length=total_bytes,
+        )
+
+    @staticmethod
+    def _get_response_header(resp: Any, name: str) -> Optional[str]:
+        """レスポンスヘッダから値を大文字小文字非区別で安全に取得する（MagicMock は無視）。"""
+        headers = getattr(resp, "headers", None)
+        if headers is None:
+            return None
+        target = name.lower()
+        items_fn = getattr(headers, "items", None)
+        if callable(items_fn):
+            try:
+                raw_items = items_fn()
+            except Exception:
+                raw_items = None
+            if isinstance(raw_items, (list, tuple)) or isinstance(headers, dict):
+                for k, v in raw_items:
+                    if isinstance(k, str) and k.lower() == target:
+                        if isinstance(v, (str, int)) and not isinstance(v, bool):
+                            return str(v).strip()
+                        return None
+        get_fn = getattr(headers, "get", None)
+        if callable(get_fn):
+            try:
+                val = get_fn(name)
+            except Exception:
+                return None
+            if isinstance(val, (str, int)) and not isinstance(val, bool):
+                return str(val).strip()
+        return None
+
+    @classmethod
     def _build_download_request(
         cls,
         runtime_url: str,
@@ -222,7 +336,10 @@ class JupyterProxy:
         url = f"{clean_url}/files/{cls._encode_remote_path(remote_path)}"
         cls._validate_url(url)
 
-        headers = {"X-Colab-Runtime-Proxy-Token": proxy_token}
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": proxy_token,
+            "Accept-Encoding": "identity",
+        }
         if byte_range:
             headers["Range"] = byte_range
         return urllib.request.Request(url, headers=headers, method="GET")
@@ -253,6 +370,141 @@ class JupyterProxy:
         except urllib.error.HTTPError as e:
             err = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"File download failed [HTTP {e.code}]: {err}") from e
+        except (
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+            ConnectionResetError,
+        ) as e:
+            partial = len(getattr(e, "partial", None) or b"")
+            raise TransportError(
+                f"Incomplete response during file download ({partial} partial bytes): {e}",
+                phase="response_partial",
+                partial_bytes=partial,
+            ) from e
+
+    @classmethod
+    def download_file_to_path_detailed(
+        cls,
+        runtime_url: str,
+        proxy_token: str,
+        remote_path: str,
+        local_path: str,
+        byte_range: Optional[str] = None,
+        chunk_size: int = 1024 * 1024,
+        timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
+        expected_md5: Optional[str] = None,
+    ) -> TransferReceipt:
+        """リモートファイルをストリーミングダウンロードし、完全性検査後に原子置換して TransferReceipt を返す。
+
+        契約:
+        - ``byte_range`` 指定時は部分チャンクに対する全体 md5 照合の誤検知を防ぐため
+          ``expected_md5`` を無視して ``None`` として扱い、``md5_verified=False`` を返す。
+          全量結合後に呼び出し元で全体 md5 を検証すること。
+        - ``Content-Encoding`` が空または ``identity`` 以外のときは、圧縮前後サイズ差による
+          誤検知を避けるため ``Content-Length`` 照合をスキップする。
+        - ``Content-Length`` / ``expected_md5`` 照合は ``os.replace()`` の前に実施し、
+          不一致時は一時ファイルのみ削除して既存ファイルには一切触れない。
+        """
+        req = cls._build_download_request(
+            runtime_url, proxy_token, remote_path, byte_range=byte_range
+        )
+        effective_expected_md5 = (
+            None if byte_range else (expected_md5.lower() if expected_md5 else None)
+        )
+        parent = os.path.dirname(os.path.abspath(local_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        total_bytes = 0
+        content_length: Optional[int] = None
+        content_encoding = ""
+        hasher = hashlib.md5(usedforsecurity=False)
+        tmp_path: Optional[str] = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+                raw_cl = cls._get_response_header(resp, "Content-Length")
+                if raw_cl is not None:
+                    try:
+                        content_length = int(raw_cl)
+                    except ValueError:
+                        content_length = None
+                raw_ce = cls._get_response_header(resp, "Content-Encoding")
+                if raw_ce is not None:
+                    content_encoding = raw_ce.lower()
+
+                with tempfile.NamedTemporaryFile(
+                    dir=parent or ".", prefix=".colab_dl_", delete=False
+                ) as tmp_file:
+                    tmp_path = tmp_file.name
+                    while True:
+                        buf = resp.read(chunk_size)
+                        if not buf:
+                            break
+                        tmp_file.write(buf)
+                        hasher.update(buf)
+                        total_bytes += len(buf)
+
+            if (
+                content_length is not None
+                and content_encoding in ("", "identity")
+                and total_bytes != content_length
+            ):
+                raise TransportError(
+                    f"Downloaded byte count mismatch for '{remote_path}': "
+                    f"received {total_bytes} bytes, expected {content_length} bytes",
+                    phase="response_partial",
+                    partial_bytes=total_bytes,
+                    received_bytes=total_bytes,
+                    expected_bytes=content_length,
+                )
+
+            actual_md5 = hasher.hexdigest()
+            md5_verified = False
+            if effective_expected_md5 is not None:
+                if actual_md5 != effective_expected_md5:
+                    raise ChecksumMismatchError(
+                        f"MD5 checksum mismatch for '{remote_path}': "
+                        f"expected {effective_expected_md5}, got {actual_md5}",
+                        expected_md5=effective_expected_md5,
+                        actual_md5=actual_md5,
+                        bytes_received=total_bytes,
+                    )
+                md5_verified = True
+
+            os.replace(tmp_path, local_path)
+            tmp_path = None
+            return TransferReceipt(
+                remote_path=remote_path,
+                local_path=local_path,
+                bytes=total_bytes,
+                md5=actual_md5,
+                expected_md5=effective_expected_md5,
+                md5_verified=md5_verified,
+                byte_range=byte_range,
+                content_length=content_length,
+            )
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"File download failed [HTTP {e.code}]: {err}") from e
+        except (
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+            ConnectionResetError,
+        ) as e:
+            partial = len(getattr(e, "partial", None) or b"")
+            raise TransportError(
+                f"Incomplete response during file download for '{remote_path}' "
+                f"({partial} partial bytes): {e}",
+                phase="response_partial",
+                partial_bytes=partial,
+                received_bytes=total_bytes,
+                expected_bytes=content_length,
+            ) from e
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     @classmethod
     def download_file_to_path(
@@ -266,35 +518,13 @@ class JupyterProxy:
         timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
     ) -> int:
         """リモートファイルをローカルファイルへストリーミングダウンロードし、バイト数を返す。"""
-        req = cls._build_download_request(
-            runtime_url, proxy_token, remote_path, byte_range=byte_range
-        )
-        parent = os.path.dirname(os.path.abspath(local_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        total_bytes = 0
-        tmp_path: Optional[str] = None
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-                with tempfile.NamedTemporaryFile(
-                    dir=parent or ".", prefix=".colab_dl_", delete=False
-                ) as tmp_file:
-                    tmp_path = tmp_file.name
-                    while True:
-                        buf = resp.read(chunk_size)
-                        if not buf:
-                            break
-                        tmp_file.write(buf)
-                        total_bytes += len(buf)
-            os.replace(tmp_path, local_path)
-            tmp_path = None
-            return total_bytes
-        except urllib.error.HTTPError as e:
-            err = e.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"File download failed [HTTP {e.code}]: {err}") from e
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        return cls.download_file_to_path_detailed(
+            runtime_url,
+            proxy_token,
+            remote_path,
+            local_path,
+            byte_range=byte_range,
+            chunk_size=chunk_size,
+            timeout=timeout,
+            expected_md5=None,
+        ).bytes

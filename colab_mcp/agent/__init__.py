@@ -2,6 +2,7 @@
 """
 
 from .context import ContextOptimizer
+from .poll_log import PollDiffLogger
 from .runner import ColabAgentHarness
 from .tools import (
     execute_agent_tool,
@@ -13,6 +14,7 @@ from .tools import (
 __all__ = [
     "ColabAgentHarness",
     "ContextOptimizer",
+    "PollDiffLogger",
     "execute_agent_tool",
     "get_agent_tool_definitions",
     "to_openai_tools",

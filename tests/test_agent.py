@@ -1,12 +1,16 @@
 """Unit tests for Colab Agent Harness, ContextOptimizer, and Tool Schemas."""
 
 import datetime
+import http.client
+import io
 import os
+import socket
 import tempfile
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from colab_mcp._http import HTTPStatusError, request_with_auth_retry
 from colab_mcp.agent.context import ContextOptimizer
 from colab_mcp.agent.runner import ColabAgentHarness
 from colab_mcp.agent.tools import (
@@ -16,6 +20,8 @@ from colab_mcp.agent.tools import (
     to_openai_tools,
 )
 from colab_mcp.config import ColabConfig
+from colab_mcp.errors import TransportError
+from colab_mcp.jupyter_proxy import JupyterProxy
 
 
 class TestColabAgent(unittest.TestCase):
@@ -329,10 +335,33 @@ class TestColabAgent(unittest.TestCase):
     def test_harness_execute_retries_lowercase_unavailable(
         self, mock_exec, mock_create_sess, _mock_sleep
     ):
-        """execute() が小文字の unavailable エラーでも同一 execution_id で自動リトライすることを検証する。"""
+        """execute() は既定で再送せず UNKNOWN を返し、idempotent=True 時のみ同一 execution_id で再試行する。"""
         mock_create_sess.return_value = {
             "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
         }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+
+        mock_exec.side_effect = [
+            RuntimeError("MCP tool execution error: The service is currently unavailable."),
+            {
+                "result": {
+                    "structuredContent": {
+                        "stdout": "should not run\n",
+                        "stderr": "",
+                    }
+                }
+            },
+        ]
+        res_default = harness.execute("print('ok')")
+        self.assertEqual(res_default["status"], "UNKNOWN")
+        self.assertEqual(res_default["failure_phase"], "server_error")
+        self.assertEqual(res_default["attempts"], 1)
+        self.assertFalse(res_default["retryable"])
+        self.assertIsNone(res_default["probe_result"])
+        self.assertEqual(mock_exec.call_count, 1)
+
+        mock_exec.reset_mock()
         mock_exec.side_effect = [
             RuntimeError("MCP tool execution error: The service is currently unavailable."),
             {
@@ -344,13 +373,14 @@ class TestColabAgent(unittest.TestCase):
                 }
             },
         ]
-
-        harness = ColabAgentHarness(access_token="fake-token")
-        harness.active_runtime = "runtimes/rt-1"
-        res = harness.execute("print('ok')")
+        res = harness.execute("print('ok')", idempotent=True)
 
         self.assertEqual(res["status"], "SUCCESS")
         self.assertIn("recovered ok", res["output"])
+        self.assertEqual(res["attempts"], 2)
+        self.assertIsNone(res["failure_phase"])
+        self.assertFalse(res["retryable"])
+        self.assertIsNone(res["probe_result"])
         self.assertEqual(mock_exec.call_count, 2)
         exec_id_1 = mock_exec.call_args_list[0].kwargs["execution_id"]
         exec_id_2 = mock_exec.call_args_list[1].kwargs["execution_id"]
@@ -526,19 +556,23 @@ class TestColabAgent(unittest.TestCase):
         harness = ColabAgentHarness(access_token="fake-token", timeout=30)
         harness.active_runtime = "runtimes/rt-1"
         self.assertEqual(harness.client.timeout, 30)
-        res = harness.execute("print('ok')", timeout_retries=2)
+        res = harness.execute("print('ok')", timeout_retries=2, idempotent=True)
         self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["attempts"], 2)
         self.assertEqual(mock_create_sess.call_count, 2)
         self.assertEqual(
             mock_exec.call_args_list[0].kwargs["execution_id"],
             mock_exec.call_args_list[1].kwargs["execution_id"],
         )
 
-        # リトライ枯渇時は例外を投げずエラー辞書を返す
+        # リトライ枯渇時は例外を投げず UNKNOWN 辞書を返す
         mock_exec.side_effect = TimeoutError("still timed out")
-        res_fail = harness.execute("print('fail')", timeout_retries=1)
-        self.assertEqual(res_fail["status"], "ERROR")
+        res_fail = harness.execute("print('fail')", timeout_retries=1, idempotent=True)
+        self.assertEqual(res_fail["status"], "UNKNOWN")
+        self.assertEqual(res_fail["failure_phase"], "maybe_sent")
         self.assertEqual(res_fail["error"]["name"], "TimeoutError")
+        self.assertEqual(res_fail["attempts"], 2)
+        self.assertTrue(res_fail["retryable"])
 
     def test_harness_allowed_local_dir_sandbox(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -806,6 +840,244 @@ class TestColabAgent(unittest.TestCase):
                 accelerators=["L4", "T4"],
                 min_vram_gb=48.0,
             )
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_not_sent_retries_even_when_non_idempotent(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        mock_exec.side_effect = [
+            urllib.error.URLError(socket.gaierror(-2, "name or service not known")),
+            urllib.error.URLError(ConnectionRefusedError("connection refused")),
+            {"result": {"structuredContent": {"stdout": "ok\n", "stderr": ""}}},
+        ]
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+        res = harness.execute("print('ok')", timeout_retries=2, idempotent=False)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["attempts"], 3)
+        self.assertIsNone(res["failure_phase"])
+        self.assertFalse(res["retryable"])
+        self.assertIsNone(res["probe_result"])
+        ids = [c.kwargs["execution_id"] for c in mock_exec.call_args_list]
+        self.assertEqual(len(set(ids)), 1)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_401_refreshes_token_and_retries_as_not_sent(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        mock_exec.side_effect = [
+            HTTPStatusError(401, "expired", "Colab MCP call failed [HTTP 401]: expired"),
+            {"result": {"structuredContent": {"stdout": "after refresh\n", "stderr": ""}}},
+        ]
+        with patch.object(ColabConfig, "get_token", side_effect=["stale-tok", "fresh-tok"]) as mock_tok:
+            harness = ColabAgentHarness()
+            harness.active_runtime = "runtimes/rt-1"
+            res = harness.execute("print('ok')", idempotent=False)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(mock_tok.call_args_list[-1].kwargs.get("force_refresh"), True)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_maybe_sent_does_not_retry_by_default(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+        for err in (TimeoutError("read timed out"), BrokenPipeError("broken pipe")):
+            mock_exec.reset_mock()
+            mock_exec.side_effect = err
+            res = harness.execute("print('mutate')")
+            self.assertEqual(res["status"], "UNKNOWN")
+            self.assertEqual(res["failure_phase"], "maybe_sent")
+            self.assertEqual(res["attempts"], 1)
+            self.assertFalse(res["retryable"])
+            self.assertIsNone(res["probe_result"])
+            self.assertEqual(mock_exec.call_count, 1)
+
+    @patch("urllib.request.urlopen")
+    def test_http_and_jupyter_proxy_response_partial_typed_error_no_reput(
+        self, mock_urlopen
+    ):
+        # _http.request_with_auth_retry wraps IncompleteRead with partial_bytes
+        mock_resp = MagicMock()
+        mock_resp.read.side_effect = http.client.IncompleteRead(b"partial", expected=100)
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        with self.assertRaises(TransportError) as ctx:
+            request_with_auth_retry("https://colaboratory.googleapis.com/mcp", method="POST")
+        self.assertEqual(ctx.exception.phase, "response_partial")
+        self.assertEqual(ctx.exception.partial_bytes, 7)
+
+        # RemoteDisconnected and ConnectionResetError also map to response_partial
+        for exc in (http.client.RemoteDisconnected("closed"), ConnectionResetError("reset")):
+            mock_resp.read.side_effect = exc
+            with self.assertRaises(TransportError) as ctx2:
+                request_with_auth_retry("https://colaboratory.googleapis.com/mcp", method="POST")
+            self.assertEqual(ctx2.exception.phase, "response_partial")
+
+        # JupyterProxy._put_file_chunk must NOT auto-re-PUT on response_partial
+        mock_urlopen.reset_mock()
+        mock_resp.read.side_effect = http.client.IncompleteRead(b"1234", expected=50)
+        with self.assertRaises(TransportError) as ctx3:
+            JupyterProxy._put_file_chunk(
+                "https://rt.colab.google.com/api/contents/content/a.bin",
+                "tok",
+                b"payload",
+                None,
+                timeout=30,
+            )
+        self.assertEqual(ctx3.exception.phase, "response_partial")
+        self.assertEqual(ctx3.exception.partial_bytes, 4)
+        self.assertEqual(mock_urlopen.call_count, 1)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_response_partial_never_returns_success(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+
+        mock_exec.side_effect = TransportError(
+            "incomplete response",
+            phase="response_partial",
+            partial_bytes=7,
+        )
+        res = harness.execute("print('side_effect')")
+        self.assertEqual(res["status"], "UNKNOWN")
+        self.assertEqual(res["failure_phase"], "response_partial")
+        self.assertEqual(res["attempts"], 1)
+        self.assertFalse(res["retryable"])
+        self.assertEqual(res["error"]["partial_bytes"], 7)
+
+        mock_exec.side_effect = http.client.IncompleteRead(b"abcde", expected=20)
+        res2 = harness.execute("print('side_effect')")
+        self.assertEqual(res2["status"], "UNKNOWN")
+        self.assertEqual(res2["failure_phase"], "response_partial")
+        self.assertEqual(res2["error"]["partial_bytes"], 5)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_server_error_unknown_vs_explicit_unexecuted(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+
+        for code in (429, 502, 503, 504):
+            mock_exec.reset_mock()
+            mock_exec.side_effect = HTTPStatusError(
+                code, "temporary error", f"Colab MCP call failed [HTTP {code}]: temporary error"
+            )
+            res = harness.execute("print('x')")
+            self.assertEqual(res["status"], "UNKNOWN")
+            self.assertEqual(res["failure_phase"], "server_error")
+            self.assertFalse(res["retryable"])
+            self.assertEqual(res["attempts"], 1)
+
+        for body in ("request was not executed", "キュー投入前に未実行で拒否"):
+            mock_exec.reset_mock()
+            mock_exec.side_effect = HTTPStatusError(
+                503, body, f"Colab MCP call failed [HTTP 503]: {body}"
+            )
+            res = harness.execute("print('x')")
+            self.assertEqual(res["status"], "ERROR")
+            self.assertEqual(res["failure_phase"], "server_error")
+            self.assertTrue(res["retryable"])
+            self.assertEqual(res["attempts"], 1)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_probe_hook_semantics(
+        self, mock_exec, mock_create_sess, _mock_sleep
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+
+        # probe() returns False -> retry ONCE with NEW execution_id
+        seen_ids = []
+
+        def probe_false(eid):
+            seen_ids.append(eid)
+            return False
+
+        mock_exec.side_effect = [
+            TimeoutError("read timed out"),
+            {"result": {"structuredContent": {"stdout": "retried once\n", "stderr": ""}}},
+        ]
+        res_retry = harness.execute("print('job')", probe=probe_false)
+        self.assertEqual(res_retry["status"], "SUCCESS")
+        self.assertEqual(res_retry["attempts"], 2)
+        self.assertIs(res_retry["probe_result"], False)
+        exec_id_1 = mock_exec.call_args_list[0].kwargs["execution_id"]
+        exec_id_2 = mock_exec.call_args_list[1].kwargs["execution_id"]
+        self.assertNotEqual(exec_id_1, exec_id_2)
+        self.assertEqual(seen_ids, [exec_id_1])
+        self.assertEqual(res_retry["execution_id"], exec_id_2)
+
+        # probe() returns False then second attempt also fails -> no second probe, UNKNOWN
+        probe_calls = []
+
+        def probe_false_once():
+            probe_calls.append(True)
+            return False
+
+        mock_exec.reset_mock()
+        mock_exec.side_effect = [
+            TimeoutError("first timeout"),
+            TimeoutError("second timeout"),
+        ]
+        res_double_fail = harness.execute("print('job')", probe=probe_false_once)
+        self.assertEqual(res_double_fail["status"], "UNKNOWN")
+        self.assertEqual(res_double_fail["attempts"], 2)
+        self.assertIs(res_double_fail["probe_result"], False)
+        self.assertEqual(len(probe_calls), 1)
+        self.assertNotEqual(
+            mock_exec.call_args_list[0].kwargs["execution_id"],
+            mock_exec.call_args_list[1].kwargs["execution_id"],
+        )
+
+        # probe() returning True, None, or raising -> fail-closed, no retry
+        for probe_fn, expected_probe_res in (
+            (lambda: True, True),
+            (lambda: None, None),
+            (lambda: (_ for _ in ()).throw(RuntimeError("probe boom")), None),
+        ):
+            mock_exec.reset_mock()
+            mock_exec.side_effect = TimeoutError("read timed out")
+            res_closed = harness.execute("print('job')", probe=probe_fn)
+            self.assertEqual(res_closed["status"], "UNKNOWN")
+            self.assertEqual(res_closed["failure_phase"], "maybe_sent")
+            self.assertEqual(res_closed["attempts"], 1)
+            self.assertFalse(res_closed["retryable"])
+            self.assertIs(res_closed["probe_result"], expected_probe_res)
+            self.assertEqual(mock_exec.call_count, 1)
 
 
 if __name__ == "__main__":
