@@ -5,7 +5,6 @@ eligibility checks, auto-provisioning (CPU/GPU/TPU), automatic proxy token
 refresh, context-optimized code execution, and safe teardown for AI agents.
 """
 
-from dataclasses import asdict
 import datetime
 import http.client
 import inspect
@@ -15,6 +14,7 @@ import sys
 import time
 import urllib.error
 import uuid
+from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .._http import HTTPStatusError, classify_url_error_phase

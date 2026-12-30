@@ -2,7 +2,6 @@
 
 import datetime
 import http.client
-import io
 import os
 import socket
 import tempfile

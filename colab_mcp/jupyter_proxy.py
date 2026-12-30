@@ -9,7 +9,6 @@ Complies with Colab Jupyter Contents API rules:
 """
 
 import base64
-from dataclasses import dataclass
 import hashlib
 import http.client
 import json
@@ -18,6 +17,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from .config import ColabConfig
