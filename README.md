@@ -102,6 +102,7 @@ colab-cli check
 | `GOOGLE_APPLICATION_CREDENTIALS` | Custom ADC JSON path | Defaults to `~/.config/gcloud/application_default_credentials.json` |
 | `COLAB_MCP_ENDPOINT` | Override Hosted MCP endpoint URL | Defaults to `https://colaboratory.googleapis.com/mcp` |
 | `COLAB_IGNORE_CWD_DOTENV` | Skip `.env` in working directory | Set to `1` or `true` to load only `~/.env.colab` |
+| `COLAB_CIRCUIT_STATE_PATH` | Persistent circuit-breaker JSON path | Defaults to `~/.cache/colab_tools/circuit_breaker.json` on CLI; set to `none`/`off`/`0` to disable |
 | `COLAB_SKIP_LIVE_TESTS` | Skip live endpoint tests | Set to `1` or `true` to skip `test_live_mcp.py` in `run_tests.py` |
 
 ---
@@ -155,6 +156,30 @@ except AccountRestrictedError as e:
     # Check https://colab.research.google.com in a browser before resetting:
     # agent.reset_circuit_breaker()
     raise SystemExit(f"Account restricted or circuit open ({agent.circuit_open}): {e}")
+```
+
+#### Cross-Process Circuit-Breaker Persistence (`CircuitBreakerStore`)
+
+`CircuitBreakerStore` (`colab_mcp/state.py`) persists `circuit_open`, `consecutive_503`, `opened_at`, and optional `cooldown_until` atomically (temp file + `fsync` + `os.replace` + POSIX `flock` when available) so separate CLI/cron invocations share circuit state:
+
+- `colab-cli` enables persistence by default at `~/.cache/colab_tools/circuit_breaker.json` (override via `COLAB_CIRCUIT_STATE_PATH` or `--circuit-state-path`, opt out via `--no-circuit-state`).
+- Optional `--circuit-cooldown` / `circuit_cooldown_seconds` enables auto-expiry only for consecutive-503 trips; explicit `DENYLISTED` / `outcome: 5` trips always require manual reset (`colab-cli circuit reset`).
+- In Python, pass `circuit_state_path=...` or `persist_circuit_state=True` to `ColabAgentHarness`.
+
+#### Detached Job Execution (`DetachedJobRunner` / `JobStatusStore`)
+
+For long-running jobs that must survive disconnects or process restarts, `colab_mcp.agent` provides an explicit state machine (`JobState`: `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `UNKNOWN`, `CANCELLED`) backed by atomic JSON persistence (`JobStatusStore`):
+
+```python
+from colab_mcp.agent import ColabAgentHarness, DetachedJobRunner, PollDiffLogger
+
+with ColabAgentHarness(auto_teardown=False) as harness:
+    runner = DetachedJobRunner(harness, "./state/job_status.json")
+    runner.launch("print('training started')", accelerator="T4")
+    with PollDiffLogger(open("./state/poll.log", "a", encoding="utf-8")) as poll_log:
+        final_record = runner.wait(poll_interval=5.0, poll_logger=poll_log)
+    logs = runner.fetch_logs()
+    print(final_record.state, final_record.exit_code, logs["content"])
 ```
 
 #### File Sync & Execution
@@ -241,6 +266,12 @@ colab-cli runtimes list
 colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem --fallback-delay 2.0 --max-consecutive-503 2 | jq .
 colab-cli runtimes get <RUNTIME_NAME>          # pass --show-secrets to print raw tokens
 colab-cli runtimes delete <RUNTIME_NAME>
+
+# Inspect or reset persistent cross-process circuit breaker state
+colab-cli circuit status
+colab-cli circuit reset
+colab-cli runtimes create --gpu T4 --circuit-state-path ./state/cb.json --circuit-cooldown 600
+colab-cli runtimes create --gpu T4 --no-circuit-state
 
 # Sessions & execution
 colab-cli sessions create <RUNTIME_NAME>

@@ -13,6 +13,7 @@ from .config import ColabConfig
 from .errors import AccountRestrictedError, ChecksumMismatchError, TransportError
 from .jupyter_proxy import JupyterProxy, TransferReceipt
 from .mcp_client import ColabMCPClient
+from .state import CircuitBreakerState, CircuitBreakerStore
 
 __version__ = "0.1.0"
 __all__ = [
@@ -24,5 +25,7 @@ __all__ = [
     "TransportError",
     "AccountRestrictedError",
     "ChecksumMismatchError",
+    "CircuitBreakerState",
+    "CircuitBreakerStore",
     "ColabAgentHarness",
 ]
