@@ -23,6 +23,9 @@ def main():
             default_accelerator="T4",
             fallback_delay_seconds=2.0,
             max_consecutive_503=2,
+            # colab-cli / cron 等の別プロセスとサーキットブレーカー状態を共有する
+            # （~/.cache/colab_tools/circuit_breaker.json、COLAB_CIRCUIT_STATE_PATH で変更可）
+            persist_circuit_state=True,
         ) as agent:
             print("[エージェント] T4 GPU ランタイムを準備しています...")
             rt = agent.ensure_runtime(accelerator="T4")
