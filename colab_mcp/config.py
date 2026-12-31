@@ -65,6 +65,26 @@ class ColabConfig:
         return override or cls.DEFAULT_MCP_ENDPOINT
 
     @classmethod
+    def default_circuit_state_path(cls) -> str:
+        """既定のプロセス跨ぎサーキットブレーカー状態ファイルパスを返す。"""
+        base = (os.environ.get("XDG_CACHE_HOME") or "").strip() or os.path.expanduser(
+            "~/.cache"
+        )
+        return os.path.join(base, "colab_tools", "circuit_breaker.json")
+
+    @classmethod
+    def get_circuit_state_path(cls, *, default_enabled: bool = False) -> Optional[str]:
+        """COLAB_CIRCUIT_STATE_PATH 環境変数または既定値から状態ファイルパスを解決する。"""
+        cls.load_env()
+        raw = os.environ.get("COLAB_CIRCUIT_STATE_PATH")
+        if raw is not None:
+            stripped = raw.strip()
+            if not stripped or stripped.lower() in ("none", "off", "0", "false"):
+                return None
+            return os.path.expanduser(stripped)
+        return cls.default_circuit_state_path() if default_enabled else None
+
+    @classmethod
     def validate_url(cls, url: str) -> None:
         """URL スキームを検証し、HTTPS または localhost 上の HTTP のみを許可する。"""
         parsed = urllib.parse.urlparse(url)

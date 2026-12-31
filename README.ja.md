@@ -102,6 +102,7 @@ colab-cli check
 | `GOOGLE_APPLICATION_CREDENTIALS` | ADC JSON のカスタムパス | 未指定時は `~/.config/gcloud/application_default_credentials.json` |
 | `COLAB_MCP_ENDPOINT` | Hosted MCP エンドポイントの上書き | 未指定時は `https://colaboratory.googleapis.com/mcp` |
 | `COLAB_IGNORE_CWD_DOTENV` | 作業ディレクトリ `.env` の無視 | `1` または `true` で `~/.env.colab` のみ読込 |
+| `COLAB_CIRCUIT_STATE_PATH` | プロセス跨ぎサーキットブレーカー状態ファイル | CLI 既定は `~/.cache/colab_tools/circuit_breaker.json`（`none`/`off`/`0` で無効化） |
 | `COLAB_SKIP_LIVE_TESTS` | ライブテストのスキップ | `1` または `true` で `run_tests.py` の `test_live_mcp.py` を除外 |
 
 ---
@@ -154,6 +155,30 @@ except AccountRestrictedError as e:
     # ループで再試行せず即停止し、https://colab.research.google.com を確認する
     # 確認・解除後のみ agent.reset_circuit_breaker() で手動リセット可能
     raise SystemExit(f"制限検知またはサーキットブレーカー作動 ({agent.circuit_open}): {e}")
+```
+
+#### プロセス跨ぎサーキットブレーカー永続化（`CircuitBreakerStore`）
+
+`CircuitBreakerStore`（`colab_mcp/state.py`）は `circuit_open`・`consecutive_503`・`opened_at`・任意の `cooldown_until` を原子的書き込み（一時ファイル + `fsync` + `os.replace` + POSIX `flock`）で JSON に保存し、別プロセス／cron 間で遮断状態を共有します。
+
+- `colab-cli` では既定で `~/.cache/colab_tools/circuit_breaker.json` に保存されます（`COLAB_CIRCUIT_STATE_PATH` または `--circuit-state-path` で変更、`--no-circuit-state` で無効化）。
+- `--circuit-cooldown` / `circuit_cooldown_seconds` の自動解除は連続 503 遮断時のみ有効で、明示的な `DENYLISTED` / `outcome: 5` 遮断は常に手動リセット（`colab-cli circuit reset`）が必要です。
+- Python API では `ColabAgentHarness(circuit_state_path=...)` または `persist_circuit_state=True` を指定します。
+
+#### デタッチジョブ実行（`DetachedJobRunner` / `JobStatusStore`）
+
+切断やプロセス再起動を跨ぐ長時間ジョブ向けに、明示的な状態機械（`JobState`: `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `UNKNOWN`, `CANCELLED`）と原子的 JSON 永続化（`JobStatusStore`）を提供します。
+
+```python
+from colab_mcp.agent import ColabAgentHarness, DetachedJobRunner, PollDiffLogger
+
+with ColabAgentHarness(auto_teardown=False) as harness:
+    runner = DetachedJobRunner(harness, "./state/job_status.json")
+    runner.launch("print('training started')", accelerator="T4")
+    with PollDiffLogger(open("./state/poll.log", "a", encoding="utf-8")) as poll_log:
+        final_record = runner.wait(poll_interval=5.0, poll_logger=poll_log)
+    logs = runner.fetch_logs()
+    print(final_record.state, final_record.exit_code, logs["content"])
 ```
 
 #### ファイル同期と実行
@@ -240,6 +265,12 @@ colab-cli runtimes list
 colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem --fallback-delay 2.0 --max-consecutive-503 2 | jq .
 colab-cli runtimes get <RUNTIME_NAME>          # 生トークンが必要な場合のみ --show-secrets を指定
 colab-cli runtimes delete <RUNTIME_NAME>
+
+# プロセス跨ぎサーキットブレーカー状態の確認・リセット
+colab-cli circuit status
+colab-cli circuit reset
+colab-cli runtimes create --gpu T4 --circuit-state-path ./state/cb.json --circuit-cooldown 600
+colab-cli runtimes create --gpu T4 --no-circuit-state
 
 # セッション操作と実行
 colab-cli sessions create <RUNTIME_NAME>

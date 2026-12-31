@@ -28,6 +28,7 @@ from ..errors import (
 )
 from ..jupyter_proxy import JupyterProxy
 from ..mcp_client import ColabMCPClient, extract_tool_payload
+from ..state import CircuitBreakerStore
 from .context import ContextOptimizer
 
 
@@ -98,6 +99,9 @@ del __colab_hw_probe
         allowed_local_dir: Optional[str] = None,
         fallback_delay_seconds: float = 2.0,
         max_consecutive_503: int = 2,
+        circuit_state_path: Optional[str] = None,
+        persist_circuit_state: bool = False,
+        circuit_cooldown_seconds: Optional[float] = None,
     ):
         self.client = ColabMCPClient(
             access_token=access_token,
@@ -119,6 +123,32 @@ del __colab_hw_probe
         self.fallback_delay_seconds: float = delay
         self.max_consecutive_503: int = int(max_consecutive_503)
 
+        resolved_state_path: Optional[str]
+        if circuit_state_path is not None:
+            stripped = circuit_state_path.strip()
+            resolved_state_path = (
+                None
+                if not stripped or stripped.lower() in ("none", "off", "0", "false")
+                else os.path.expanduser(stripped)
+            )
+        elif persist_circuit_state:
+            resolved_state_path = ColabConfig.get_circuit_state_path(
+                default_enabled=True
+            )
+        else:
+            resolved_state_path = ColabConfig.get_circuit_state_path(
+                default_enabled=False
+            )
+
+        self._circuit_store: Optional[CircuitBreakerStore] = (
+            CircuitBreakerStore(
+                resolved_state_path,
+                cooldown_seconds=circuit_cooldown_seconds,
+            )
+            if resolved_state_path is not None
+            else None
+        )
+
         self.active_runtime: Optional[str] = None
         self.active_session: Optional[str] = None
         self.runtime_connection: Optional[Dict[str, Any]] = None
@@ -133,17 +163,43 @@ del __colab_hw_probe
     @property
     def circuit_open(self) -> bool:
         """サーキットブレーカーが開いている（制限疑いで割当遮断中）かを返す。"""
+        if self._circuit_store is not None:
+            state = self._circuit_store.load()
+            self._circuit_open = state.circuit_open
+            self._circuit_reason = state.reason
+            self._consecutive_503 = state.consecutive_503
+            return state.circuit_open
         return self._circuit_open
 
     @property
     def circuit_reason(self) -> Optional[str]:
         """サーキットブレーカーが開いた理由を返す（閉じていれば None）。"""
+        if self._circuit_store is not None:
+            state = self._circuit_store.load()
+            self._circuit_open = state.circuit_open
+            self._circuit_reason = state.reason
+            self._consecutive_503 = state.consecutive_503
+            return state.reason
         return self._circuit_reason
 
-    def _trip_circuit_breaker(self, reason: str) -> None:
+    def _trip_circuit_breaker(
+        self,
+        reason: str,
+        *,
+        manual_reset_required: bool = True,
+    ) -> None:
         """制限疑いまたは連続 503 検知時にサーキットブレーカーを開き警告を出力する。"""
         self._circuit_open = True
         self._circuit_reason = reason
+        if self._circuit_store is not None:
+            state = self._circuit_store.trip(
+                reason,
+                manual_reset_required=manual_reset_required,
+                consecutive_503=self._consecutive_503,
+            )
+            self._circuit_open = state.circuit_open
+            self._circuit_reason = state.reason
+            self._consecutive_503 = state.consecutive_503
         sys.stderr.write(
             f"[ColabAgentHarness] WARNING: Circuit breaker tripped: {reason}\n"
         )
@@ -154,6 +210,8 @@ del __colab_hw_probe
         self._circuit_open = False
         self._circuit_reason = None
         self._consecutive_503 = 0
+        if self._circuit_store is not None:
+            self._circuit_store.reset()
 
     def __enter__(self):
         return self
@@ -456,9 +514,9 @@ del __colab_hw_probe
             )
 
         # 3. 候補順にフォールバックしながら create_runtime を試行
-        if self._circuit_open:
+        if self.circuit_open:
             raise AccountRestrictedError(
-                f"Runtime provisioning blocked by circuit breaker: {self._circuit_reason}",
+                f"Runtime provisioning blocked by circuit breaker: {self.circuit_reason}",
                 circuit_open=True,
             )
 
@@ -475,7 +533,7 @@ del __colab_hw_probe
             except RuntimeError as e:
                 errors.append(f"{normalized_acc}: {e}")
                 if is_account_restriction_error(e):
-                    self._trip_circuit_breaker(str(e))
+                    self._trip_circuit_breaker(str(e), manual_reset_required=True)
                     if isinstance(e, AccountRestrictedError):
                         e.circuit_open = True
                         raise
@@ -487,25 +545,54 @@ del __colab_hw_probe
                         circuit_open=True,
                     ) from e
                 if self._is_http_503_error(e):
-                    self._consecutive_503 += 1
-                    if (
-                        self.max_consecutive_503 > 0
-                        and self._consecutive_503 >= self.max_consecutive_503
-                    ):
+                    if self._circuit_store is not None:
+                        preview_count = self._circuit_store.load().consecutive_503 + 1
                         reason = (
-                            f"Circuit breaker tripped after {self._consecutive_503} consecutive "
+                            f"Circuit breaker tripped after {preview_count} consecutive "
                             "HTTP 503 errors during runtime provisioning. Stop and check "
                             "https://colab.research.google.com for account restrictions before "
                             f"retrying. Last error: {e}"
                         )
-                        self._trip_circuit_breaker(reason)
-                        raise AccountRestrictedError(
+                        cb_state = self._circuit_store.record_503(
                             reason,
-                            http_status=503,
-                            body=getattr(e, "body", ""),
-                            reason="consecutive_503",
-                            circuit_open=True,
-                        ) from e
+                            max_consecutive_503=self.max_consecutive_503,
+                        )
+                        self._consecutive_503 = cb_state.consecutive_503
+                        if cb_state.circuit_open:
+                            final_reason = cb_state.reason or reason
+                            self._circuit_open = True
+                            self._circuit_reason = final_reason
+                            sys.stderr.write(
+                                f"[ColabAgentHarness] WARNING: Circuit breaker tripped: {final_reason}\n"
+                            )
+                            sys.stderr.flush()
+                            raise AccountRestrictedError(
+                                final_reason,
+                                http_status=503,
+                                body=getattr(e, "body", ""),
+                                reason="consecutive_503",
+                                circuit_open=True,
+                            ) from e
+                    else:
+                        self._consecutive_503 += 1
+                        if (
+                            self.max_consecutive_503 > 0
+                            and self._consecutive_503 >= self.max_consecutive_503
+                        ):
+                            reason = (
+                                f"Circuit breaker tripped after {self._consecutive_503} consecutive "
+                                "HTTP 503 errors during runtime provisioning. Stop and check "
+                                "https://colab.research.google.com for account restrictions before "
+                                f"retrying. Last error: {e}"
+                            )
+                            self._trip_circuit_breaker(reason, manual_reset_required=True)
+                            raise AccountRestrictedError(
+                                reason,
+                                http_status=503,
+                                body=getattr(e, "body", ""),
+                                reason="consecutive_503",
+                                circuit_open=True,
+                            ) from e
                 has_next = idx + 1 < len(provision_targets)
                 if has_next and self._is_capacity_or_fallback_error(e):
                     next_acc = provision_targets[idx + 1][1]
@@ -527,6 +614,8 @@ del __colab_hw_probe
             if not self.active_runtime:
                 raise RuntimeError(f"Failed to obtain runtime name from response: {res}")
             self._consecutive_503 = 0
+            if self._circuit_store is not None:
+                self._circuit_store.record_success()
             self.active_runtime_spec = spec
             self._owns_runtime = True
             self._reset_probe_cache()

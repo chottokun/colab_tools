@@ -7,6 +7,8 @@ Usage:
   colab-cli runtimes list
   colab-cli runtimes create [--gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE] [--id ID]
                             [--fallback-delay SECONDS] [--max-consecutive-503 N]
+                            [--circuit-state-path PATH | --no-circuit-state]
+                            [--circuit-cooldown SECONDS]
   colab-cli runtimes get RUNTIME_NAME
   colab-cli runtimes delete RUNTIME_NAME
   colab-cli sessions create RUNTIME_NAME [--id SESSION_ID]
@@ -15,9 +17,12 @@ Usage:
   colab-cli exec (--session SESSION | --runtime RUNTIME) (-c CODE | -f FILE) [--timeout SECONDS]
   colab-cli files upload RUNTIME_NAME LOCAL_FILE REMOTE_PATH
   colab-cli files download RUNTIME_NAME REMOTE_PATH LOCAL_FILE
+  colab-cli circuit (status | reset) [--circuit-state-path PATH] [--circuit-cooldown SECONDS]
   colab-cli agent run [--cpu | --gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE]
                       [--min-vram-gb GB] [--validate-spec] [--teardown]
                       [--timeout SECONDS] [--fallback-delay SECONDS] [--max-consecutive-503 N]
+                      [--circuit-state-path PATH | --no-circuit-state]
+                      [--circuit-cooldown SECONDS]
                       (-c CODE | -f FILE)
   colab-cli agent tools [--format openai|anthropic|raw]
   colab-cli proxy
@@ -26,14 +31,17 @@ Usage:
 import argparse
 import json
 import math
+import os
 import sys
 import time
+from typing import Optional
 
 from .config import ColabConfig
 from .errors import AccountRestrictedError, is_account_restriction_error
 from .jupyter_proxy import JupyterProxy
 from .mcp_client import ColabMCPClient
 from .mcp_proxy import run_proxy
+from .state import CircuitBreakerStore
 
 
 def get_client(timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT) -> ColabMCPClient:
@@ -113,6 +121,33 @@ def _resolve_max_consecutive_503(args) -> int:
     return 2
 
 
+def _resolve_circuit_state_path(args, *, default_enabled: Optional[bool] = None) -> Optional[str]:
+    if getattr(args, "no_circuit_state", False) is True:
+        return None
+    val = getattr(args, "circuit_state_path", None)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped or stripped.lower() in ("none", "off", "0", "false"):
+            return None
+        return os.path.expanduser(stripped)
+    use_default = (
+        default_enabled
+        if default_enabled is not None
+        else (getattr(args, "_from_cli_main", False) is True)
+    )
+    return ColabConfig.get_circuit_state_path(default_enabled=use_default)
+
+
+def _resolve_circuit_cooldown(args) -> Optional[float]:
+    val = getattr(args, "circuit_cooldown", None)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        parsed = float(val)
+        if not math.isfinite(parsed) or parsed < 0:
+            raise ValueError("circuit_cooldown must be a finite number >= 0")
+        return parsed
+    return None
+
+
 def cmd_subscription(args):
     """Retrieves subscription tier."""
     client = get_client()
@@ -147,10 +182,26 @@ def cmd_runtimes_create(args):
     from .agent.runner import ColabAgentHarness
     from .mcp_client import extract_tool_payload
 
-    client = get_client()
-    shape = f"SHAPE_{args.shape.upper()}" if args.shape else "SHAPE_STANDARD"
     fallback_delay = _resolve_fallback_delay(args)
     max_consecutive_503 = _resolve_max_consecutive_503(args)
+    circuit_state_path = _resolve_circuit_state_path(args)
+    circuit_cooldown = _resolve_circuit_cooldown(args)
+    circuit_store = (
+        CircuitBreakerStore(circuit_state_path, cooldown_seconds=circuit_cooldown)
+        if circuit_state_path is not None
+        else None
+    )
+    if circuit_store is not None:
+        is_open, open_reason = circuit_store.is_open()
+        if is_open:
+            raise AccountRestrictedError(
+                f"Runtime provisioning blocked by persistent circuit breaker: {open_reason}",
+                reason="circuit_open",
+                circuit_open=True,
+            )
+
+    client = get_client()
+    shape = f"SHAPE_{args.shape.upper()}" if args.shape else "SHAPE_STANDARD"
 
     if args.gpu:
         accs = ColabAgentHarness._parse_accelerators(args.gpu, None, "T4")
@@ -182,31 +233,58 @@ def cmd_runtimes_create(args):
                 )
             ):
                 extract_tool_payload(res)
+            if circuit_store is not None:
+                circuit_store.record_success()
             _print_json(res, show_secrets=getattr(args, "show_secrets", False))
             return
         except RuntimeError as e:
             if is_account_restriction_error(e):
+                if circuit_store is not None:
+                    circuit_store.trip(str(e), manual_reset_required=True)
                 print(
                     "[colab-cli] WARNING: Account restriction detected; stopping immediately without fallback.",
                     file=sys.stderr,
                 )
                 raise
             if ColabAgentHarness._is_http_503_error(e):
-                consecutive_503 += 1
-                if max_consecutive_503 > 0 and consecutive_503 >= max_consecutive_503:
+                if circuit_store is not None:
+                    preview_count = circuit_store.load().consecutive_503 + 1
                     reason = (
-                        f"Circuit breaker tripped after {consecutive_503} consecutive HTTP 503 errors "
+                        f"Circuit breaker tripped after {preview_count} consecutive HTTP 503 errors "
                         "during runtime provisioning. Stop and check https://colab.research.google.com "
                         f"for account restrictions before retrying. Last error: {e}"
                     )
-                    print(f"[colab-cli] WARNING: {reason}", file=sys.stderr)
-                    raise AccountRestrictedError(
+                    state = circuit_store.record_503(
                         reason,
-                        http_status=503,
-                        body=getattr(e, "body", ""),
-                        reason="consecutive_503",
-                        circuit_open=True,
-                    ) from e
+                        max_consecutive_503=max_consecutive_503,
+                    )
+                    consecutive_503 = state.consecutive_503
+                    if state.circuit_open:
+                        final_reason = state.reason or reason
+                        print(f"[colab-cli] WARNING: {final_reason}", file=sys.stderr)
+                        raise AccountRestrictedError(
+                            final_reason,
+                            http_status=503,
+                            body=getattr(e, "body", ""),
+                            reason="consecutive_503",
+                            circuit_open=True,
+                        ) from e
+                else:
+                    consecutive_503 += 1
+                    if max_consecutive_503 > 0 and consecutive_503 >= max_consecutive_503:
+                        reason = (
+                            f"Circuit breaker tripped after {consecutive_503} consecutive HTTP 503 errors "
+                            "during runtime provisioning. Stop and check https://colab.research.google.com "
+                            f"for account restrictions before retrying. Last error: {e}"
+                        )
+                        print(f"[colab-cli] WARNING: {reason}", file=sys.stderr)
+                        raise AccountRestrictedError(
+                            reason,
+                            http_status=503,
+                            body=getattr(e, "body", ""),
+                            reason="consecutive_503",
+                            circuit_open=True,
+                        ) from e
             if (
                 idx + 1 < len(targets)
                 and ColabAgentHarness._is_capacity_or_fallback_error(e)
@@ -368,6 +446,8 @@ def cmd_agent_run(args):
         timeout=timeout,
         fallback_delay_seconds=_resolve_fallback_delay(args),
         max_consecutive_503=_resolve_max_consecutive_503(args),
+        circuit_state_path=_resolve_circuit_state_path(args),
+        circuit_cooldown_seconds=_resolve_circuit_cooldown(args),
     ) as harness:
         ensure_kwargs = {"accelerator": accelerator, "shape": shape}
         if min_vram_gb is not None:
@@ -375,6 +455,34 @@ def cmd_agent_run(args):
         harness.ensure_runtime(**ensure_kwargs)
         res = harness.execute(code)
         _print_json(res, show_secrets=False)
+
+
+def cmd_circuit_status(args):
+    """Displays persistent cross-process circuit breaker state."""
+    path = _resolve_circuit_state_path(args, default_enabled=True)
+    if path is None:
+        _print_json({"path": None, "disabled": True}, show_secrets=False)
+        return
+    store = CircuitBreakerStore(
+        path, cooldown_seconds=_resolve_circuit_cooldown(args)
+    )
+    state = store.load()
+    _print_json({"path": store.path, **state.to_dict()}, show_secrets=False)
+
+
+def cmd_circuit_reset(args):
+    """Explicitly resets the persistent cross-process circuit breaker state."""
+    path = _resolve_circuit_state_path(args, default_enabled=True)
+    if path is None:
+        _print_json({"path": None, "disabled": True, "reset": False}, show_secrets=False)
+        return
+    store = CircuitBreakerStore(
+        path, cooldown_seconds=_resolve_circuit_cooldown(args)
+    )
+    state = store.reset()
+    _print_json(
+        {"path": store.path, "reset": True, **state.to_dict()}, show_secrets=False
+    )
 
 
 def cmd_agent_tools(args):
@@ -455,6 +563,22 @@ def main():
         default=2,
         help="Trip circuit breaker after this many consecutive HTTP 503 responses (0 disables; default: 2)",
     )
+    rt_create.add_argument(
+        "--circuit-state-path",
+        default=None,
+        help="Path to persistent cross-process circuit-breaker JSON (overrides COLAB_CIRCUIT_STATE_PATH)",
+    )
+    rt_create.add_argument(
+        "--no-circuit-state",
+        action="store_true",
+        help="Disable persistent cross-process circuit-breaker state for this invocation",
+    )
+    rt_create.add_argument(
+        "--circuit-cooldown",
+        type=_non_negative_float,
+        default=None,
+        help="Optional auto-expiry cooldown in seconds for consecutive-503 circuit trips (manual reset stays required for DENYLISTED)",
+    )
     rt_create.add_argument("--show-secrets", action="store_true", help="接続トークン等の機密値をマスクせず表示する")
     rt_create.set_defaults(func=cmd_runtimes_create)
 
@@ -511,6 +635,40 @@ def main():
     f_down.add_argument("local_path", help="Local destination path")
     f_down.set_defaults(func=cmd_files_download)
 
+    # circuit
+    p_circuit = subparsers.add_parser(
+        "circuit", help="Inspect or reset persistent cross-process circuit breaker state"
+    )
+    circuit_sub = p_circuit.add_subparsers(dest="action", required=True)
+
+    c_status = circuit_sub.add_parser("status", help="Show persistent circuit breaker state")
+    c_status.add_argument(
+        "--circuit-state-path",
+        default=None,
+        help="Path to persistent circuit-breaker JSON (overrides COLAB_CIRCUIT_STATE_PATH)",
+    )
+    c_status.add_argument(
+        "--circuit-cooldown",
+        type=_non_negative_float,
+        default=None,
+        help="Optional cooldown in seconds used when evaluating expiration",
+    )
+    c_status.set_defaults(func=cmd_circuit_status)
+
+    c_reset = circuit_sub.add_parser("reset", help="Reset persistent circuit breaker state")
+    c_reset.add_argument(
+        "--circuit-state-path",
+        default=None,
+        help="Path to persistent circuit-breaker JSON (overrides COLAB_CIRCUIT_STATE_PATH)",
+    )
+    c_reset.add_argument(
+        "--circuit-cooldown",
+        type=_non_negative_float,
+        default=None,
+        help="Optional cooldown in seconds",
+    )
+    c_reset.set_defaults(func=cmd_circuit_reset)
+
     # proxy
     p_proxy = subparsers.add_parser("proxy", help="Run stdio MCP Server Proxy for Claude/Cursor")
     p_proxy.set_defaults(func=cmd_proxy)
@@ -563,6 +721,22 @@ def main():
         default=2,
         help="Trip circuit breaker after this many consecutive HTTP 503 responses (0 disables; default: 2)",
     )
+    ag_run.add_argument(
+        "--circuit-state-path",
+        default=None,
+        help="Path to persistent cross-process circuit-breaker JSON (overrides COLAB_CIRCUIT_STATE_PATH)",
+    )
+    ag_run.add_argument(
+        "--no-circuit-state",
+        action="store_true",
+        help="Disable persistent cross-process circuit-breaker state for this invocation",
+    )
+    ag_run.add_argument(
+        "--circuit-cooldown",
+        type=_non_negative_float,
+        default=None,
+        help="Optional auto-expiry cooldown in seconds for consecutive-503 circuit trips (manual reset stays required for DENYLISTED)",
+    )
     ag_run.set_defaults(func=cmd_agent_run)
 
     ag_tools = agent_sub.add_parser("tools", help="Export LLM tool schemas")
@@ -570,6 +744,7 @@ def main():
     ag_tools.set_defaults(func=cmd_agent_tools)
 
     parsed = parser.parse_args()
+    parsed._from_cli_main = True
     try:
         parsed.func(parsed)
     except RuntimeError as e:
