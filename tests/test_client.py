@@ -711,6 +711,25 @@ class TestColabClients(unittest.TestCase):
                     }
                 }
             )
+        # Opt-out prevents false positives from user-code stderr in execute_code
+        for text in ("outcome: 5", "policy violation"):
+            with self.assertRaises(RuntimeError) as ctx:
+                extract_tool_payload(
+                    {
+                        "result": {
+                            "isError": True,
+                            "content": [{"type": "text", "text": text}],
+                        }
+                    },
+                    check_is_error_restriction=False,
+                )
+            self.assertNotIsInstance(ctx.exception, AccountRestrictedError)
+        # Top-level JSON-RPC error is always checked regardless of opt-out
+        with self.assertRaises(AccountRestrictedError):
+            extract_tool_payload(
+                {"error": {"code": -32000, "message": "Account DENYLISTED"}},
+                check_is_error_restriction=False,
+            )
 
 
 if __name__ == "__main__":

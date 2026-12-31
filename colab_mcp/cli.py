@@ -25,6 +25,7 @@ Usage:
 
 import argparse
 import json
+import math
 import sys
 import time
 
@@ -73,17 +74,42 @@ def _resolve_timeout(args) -> int:
     return val if isinstance(val, int) and not isinstance(val, bool) else ColabConfig.DEFAULT_HTTP_TIMEOUT
 
 
+def _non_negative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0") from e
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be an integer >= 0") from e
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be an integer >= 0")
+    return parsed
+
+
 def _resolve_fallback_delay(args) -> float:
     val = getattr(args, "fallback_delay", 2.0)
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return max(0.0, float(val))
+        parsed = float(val)
+        if not math.isfinite(parsed) or parsed < 0:
+            raise ValueError("fallback_delay must be a finite number >= 0")
+        return parsed
     return 2.0
 
 
 def _resolve_max_consecutive_503(args) -> int:
     val = getattr(args, "max_consecutive_503", 2)
     if isinstance(val, int) and not isinstance(val, bool):
-        return max(0, val)
+        if val < 0:
+            raise ValueError("max_consecutive_503 must be >= 0")
+        return val
     return 2
 
 
@@ -419,13 +445,13 @@ def main():
     rt_create.add_argument("--id", help="Optional custom runtime ID")
     rt_create.add_argument(
         "--fallback-delay",
-        type=float,
+        type=_non_negative_float,
         default=2.0,
         help="Delay in seconds between accelerator fallback attempts (default: 2.0)",
     )
     rt_create.add_argument(
         "--max-consecutive-503",
-        type=int,
+        type=_non_negative_int,
         default=2,
         help="Trip circuit breaker after this many consecutive HTTP 503 responses (0 disables; default: 2)",
     )
@@ -527,13 +553,13 @@ def main():
     )
     ag_run.add_argument(
         "--fallback-delay",
-        type=float,
+        type=_non_negative_float,
         default=2.0,
         help="Delay in seconds between accelerator fallback attempts (default: 2.0)",
     )
     ag_run.add_argument(
         "--max-consecutive-503",
-        type=int,
+        type=_non_negative_int,
         default=2,
         help="Trip circuit breaker after this many consecutive HTTP 503 responses (0 disables; default: 2)",
     )

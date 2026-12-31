@@ -328,6 +328,71 @@ class TestColabCLI(unittest.TestCase):
                 min_vram_gb=48.0,
             )
 
+    def test_cli_rejects_negative_fallback_delay_and_max_consecutive_503(self):
+        bad_argvs = [
+            ["colab-cli", "runtimes", "create", "--max-consecutive-503", "-1"],
+            ["colab-cli", "runtimes", "create", "--fallback-delay", "-0.5"],
+            ["colab-cli", "agent", "run", "-c", "print(1)", "--max-consecutive-503", "-1"],
+            ["colab-cli", "agent", "run", "-c", "print(1)", "--fallback-delay", "-1"],
+        ]
+        for argv in bad_argvs:
+            with (
+                patch.object(sys, "argv", argv),
+                patch("sys.stderr", new=io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.cli.get_client")
+    def test_runtimes_create_max_consecutive_503_zero_boundary(
+        self, mock_get_client, mock_sleep
+    ):
+        from colab_mcp.errors import AccountRestrictedError
+
+        # max_consecutive_503=0 allows opaque 503 fallback across all candidates
+        mock_client = MagicMock()
+        mock_client.create_runtime.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            {"result": {"structuredContent": {"name": "runtimes/l4-ok"}}},
+        ]
+        mock_get_client.return_value = mock_client
+
+        args = MagicMock(
+            gpu="G4,A100,L4",
+            tpu=None,
+            shape="standard",
+            id=None,
+            show_secrets=False,
+            fallback_delay=0.5,
+            max_consecutive_503=0,
+        )
+        out = io.StringIO()
+        with patch("sys.stdout", out), patch("sys.stderr", io.StringIO()):
+            cli.cmd_runtimes_create(args)
+        self.assertEqual(mock_client.create_runtime.call_count, 3)
+        self.assertEqual(
+            json.loads(out.getvalue())["result"]["structuredContent"]["name"],
+            "runtimes/l4-ok",
+        )
+
+        # Explicit AccountRestrictedError STILL aborts immediately even when 0
+        mock_client.reset_mock()
+        mock_sleep.reset_mock()
+        mock_client.create_runtime.side_effect = AccountRestrictedError(
+            'Colab MCP call failed [HTTP 503]: {"outcome": 5}',
+            http_status=503,
+            body='{"outcome": 5}',
+            reason="account_restricted",
+        )
+        with patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(AccountRestrictedError):
+                cli.cmd_runtimes_create(args)
+        self.assertEqual(mock_client.create_runtime.call_count, 1)
+        mock_sleep.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

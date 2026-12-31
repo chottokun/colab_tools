@@ -62,12 +62,17 @@ def parse_mcp_http_response(raw_body: str, content_type: str = "") -> Dict[str, 
     raise ValueError(f"Unable to parse MCP SSE response: {text[:200]}")
 
 
-def extract_tool_payload(raw_response: Dict[str, Any]) -> Dict[str, Any]:
+def extract_tool_payload(
+    raw_response: Dict[str, Any],
+    *,
+    check_is_error_restriction: bool = True,
+) -> Dict[str, Any]:
     """Extracts structured payload from a JSON-RPC MCP tools/call response.
 
     Handles:
-      1. JSON-RPC top-level `error`
-      2. MCP `result.isError == True`
+      1. JSON-RPC top-level `error` (always checked for account restriction signals)
+      2. MCP `result.isError == True` (restriction check opt-out via
+         `check_is_error_restriction=False` for `execute_code` user-code output)
       3. MCP `result.structuredContent` (official Colab MCP format)
       4. MCP `result.content[0].text` (JSON-encoded text block)
       5. Direct `result` dict (legacy/mock fallback)
@@ -101,7 +106,7 @@ def extract_tool_payload(raw_response: Dict[str, Any]) -> Dict[str, Any]:
                 err_text = first.get("text", str(first))
         detail = err_text or str(result)
         error_text = f"MCP tool execution error: {err_text or result}"
-        if is_account_restriction_text(detail):
+        if check_is_error_restriction and is_account_restriction_text(detail):
             raise AccountRestrictedError(
                 error_text,
                 body=detail,

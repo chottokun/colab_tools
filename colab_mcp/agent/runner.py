@@ -9,6 +9,7 @@ import datetime
 import http.client
 import inspect
 import json
+import math
 import os
 import sys
 import time
@@ -110,8 +111,13 @@ del __colab_hw_probe
         self.allowed_local_dir: Optional[str] = (
             os.path.realpath(allowed_local_dir) if allowed_local_dir else None
         )
-        self.fallback_delay_seconds: float = max(0.0, float(fallback_delay_seconds))
-        self.max_consecutive_503: int = max(0, int(max_consecutive_503))
+        delay = float(fallback_delay_seconds)
+        if isinstance(fallback_delay_seconds, bool) or not math.isfinite(delay) or delay < 0:
+            raise ValueError("fallback_delay_seconds must be a finite number >= 0")
+        if isinstance(max_consecutive_503, bool) or int(max_consecutive_503) < 0:
+            raise ValueError("max_consecutive_503 must be >= 0")
+        self.fallback_delay_seconds: float = delay
+        self.max_consecutive_503: int = int(max_consecutive_503)
 
         self.active_runtime: Optional[str] = None
         self.active_session: Optional[str] = None
@@ -513,7 +519,6 @@ del __colab_hw_probe
                     continue
                 raise
 
-            self._consecutive_503 = 0
             if "runtime" in rt_data and isinstance(rt_data["runtime"], dict):
                 rt_data = rt_data["runtime"]
 
@@ -521,6 +526,7 @@ del __colab_hw_probe
             self.runtime_connection = rt_data.get("connectionInfo")
             if not self.active_runtime:
                 raise RuntimeError(f"Failed to obtain runtime name from response: {res}")
+            self._consecutive_503 = 0
             self.active_runtime_spec = spec
             self._owns_runtime = True
             self._reset_probe_cache()
@@ -810,13 +816,6 @@ del __colab_hw_probe
                 raw_res = self.client.execute_code(
                     code=code, session=session, execution_id=exec_id
                 )
-                formatted = ContextOptimizer.format_execution_result(raw_res)
-                formatted["execution_id"] = formatted.get("execution_id") or exec_id
-                formatted["attempts"] = attempts
-                formatted["failure_phase"] = None
-                formatted["retryable"] = False
-                formatted["probe_result"] = probe_result
-                return formatted
             except (
                 RuntimeError,
                 TimeoutError,
@@ -839,7 +838,6 @@ del __colab_hw_probe
                 phase, explicitly_unexecuted, http_status, is_transient = (
                     self._classify_execute_error(e)
                 )
-
                 if phase == "not_sent":
                     if http_status == 401 and not self.client._explicit_token:
                         self.client._resolve_token(force_refresh=True)
@@ -879,6 +877,27 @@ del __colab_hw_probe
                     return _error_result("ERROR", e, "server_error", True)
 
                 return _error_result("UNKNOWN", e, phase, False)
+
+            try:
+                formatted = ContextOptimizer.format_execution_result(raw_res)
+            except AccountRestrictedError as e:
+                if not self._circuit_open:
+                    self._trip_circuit_breaker(str(e))
+                return _error_result(
+                    "ERROR",
+                    e,
+                    "server_error",
+                    False,
+                    account_restricted=True,
+                )
+            except RuntimeError as e:
+                return _error_result("ERROR", e, "server_error", False)
+            formatted["execution_id"] = formatted.get("execution_id") or exec_id
+            formatted["attempts"] = attempts
+            formatted["failure_phase"] = None
+            formatted["retryable"] = False
+            formatted["probe_result"] = probe_result
+            return formatted
 
     def _transfer_with_token_retry(self, transfer_fn) -> Any:
         """プロキシトークンの期限切れ（HTTP 401/403）時に 1 回だけトークン更新して再試行する。"""

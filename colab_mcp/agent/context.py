@@ -32,7 +32,9 @@ class ContextOptimizer:
     @classmethod
     def format_execution_result(cls, raw_result: Dict[str, Any]) -> Dict[str, Any]:
         """Normalizes and truncates `execute_code` responses for LLM consumption."""
-        payload = extract_tool_payload(raw_result)
+        # execute_code の isError 本文にはユーザーコードの stderr/トレースバックが入り得るため、
+        # アカウント制限の誤検知を避ける目的で isError 経路の文字列判定を無効化する
+        payload = extract_tool_payload(raw_result, check_is_error_restriction=False)
 
         stdout = payload.get("stdout", "") or ""
         stderr = payload.get("stderr", "") or ""
