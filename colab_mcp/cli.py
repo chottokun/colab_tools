@@ -383,6 +383,24 @@ def cmd_files_upload(args):
     client = get_client()
     url, token = _resolve_runtime_connection(client, args.runtime)
 
+    if getattr(args, "verify", False) is True:
+        from dataclasses import asdict
+
+        receipt = JupyterProxy.upload_file_path_verified(
+            url,
+            token,
+            args.local_path,
+            args.remote_path,
+            verify_landing=True,
+        )
+        print(
+            f"Uploaded & verified {args.local_path} -> {args.remote_path} "
+            f"({receipt.bytes} bytes, md5={receipt.md5})",
+            file=sys.stderr,
+        )
+        _print_json(asdict(receipt), show_secrets=False)
+        return
+
     res = JupyterProxy.upload_file_path(url, token, args.local_path, args.remote_path)
     print(f"Uploaded {args.local_path} -> {args.remote_path}", file=sys.stderr)
     _print_json(res, show_secrets=getattr(args, "show_secrets", False))
@@ -627,6 +645,11 @@ def main():
     f_up.add_argument("runtime", help="Runtime resource name")
     f_up.add_argument("local_path", help="Local file path")
     f_up.add_argument("remote_path", help="Remote file path (e.g. content/data.csv)")
+    f_up.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify remote file existence, byte count, and MD5 after upload",
+    )
     f_up.set_defaults(func=cmd_files_upload)
 
     f_down = files_sub.add_parser("download", help="Download a file from runtime")

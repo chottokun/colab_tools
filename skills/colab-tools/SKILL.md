@@ -45,8 +45,8 @@ colab-cli runtimes get "$RT"
 colab-cli exec --runtime "$RT" -c "import torch; print(torch.cuda.is_available())" --timeout 120
 colab-cli exec --runtime "$RT" -f script.py
 
-# Stream file upload / download (parent directories created automatically, atomic download write)
-colab-cli files upload "$RT" ./data.csv content/data.csv
+# Stream file upload / download (parent directories created automatically, atomic download write; add --verify for MD5 landing check)
+colab-cli files upload "$RT" ./data.csv content/data.csv --verify
 colab-cli files download "$RT" content/model.pt ./outputs/model.pt
 
 # Autonomous agent runner (fallback list + nvidia-smi VRAM guard + circuit breaker + auto-teardown)
@@ -195,12 +195,16 @@ Register the zero-dependency stdio bridge in Claude Desktop, Claude Code, Cursor
    - `HTTP 503` on Colab can indicate an account restriction (`outcome: 5` / `DENYLISTED`) rather than GPU capacity shortage.
    - On restriction indicators, `colab_tools` raises `AccountRestrictedError` (a `TransportError` subclass) with `retryable=False` (and `account_restricted=True` / `circuit_open=True` in `execute()` and MCP proxy `error.data`). Do **not** retry, do **not** loop across accelerators, and instruct the user to check `https://colab.research.google.com` in a browser.
    - `ColabAgentHarness` and `colab-cli runtimes create` enforce a delay between fallback attempts (`fallback_delay_seconds=2.0` / `--fallback-delay`) and trip a circuit breaker after consecutive opaque HTTP 503s (`max_consecutive_503=2` / `--max-consecutive-503`). Never wrap provisioning in tight retry loops.
-   - Cross-process persistence (`CircuitBreakerStore` in `colab_mcp/state.py`): `colab-cli` persists state atomically to `~/.cache/colab_tools/circuit_breaker.json` (override via `COLAB_CIRCUIT_STATE_PATH` or `--circuit-state-path`; opt out with `--no-circuit-state` or `none`). Inspect/reset via `colab-cli circuit status` and `colab-cli circuit reset`. Explicit `DENYLISTED` / `outcome: 5` trips always require manual reset even when `--circuit-cooldown` is set.
-4. **Detached jobs with persistent status JSON (`DetachedJobRunner`)**:
+   - Cross-process persistence (`CircuitBreakerStore` in `colab_mcp/state.py`): `colab-cli` persists state atomically to `~/.cache/colab_tools/circuit_breaker.json` (override via `COLAB_CIRCUIT_STATE_PATH` or `--circuit-state-path`; opt out with `--no-circuit-state` or `none`). Corrupted JSON files are quarantined to `<path>.corrupt.<YYYYMMDDTHHMMSSZ>` before falling back to closed. Inspect/reset via `colab-cli circuit status` and `colab-cli circuit reset`. Explicit `DENYLISTED` / `outcome: 5` trips always require manual reset even when `--circuit-cooldown` is set.
+   - Python drivers calling `ColabAgentHarness` directly should pass `persist_circuit_state=True` (in-memory by default) to share state with `colab-cli`.
+4. **Upload landing verification & safe base64 fallback**:
+   - Use `colab-cli files upload ... --verify`, `JupyterProxy.upload_file_path_verified(...)`, or `ColabAgentHarness.upload_file(..., verify_landing=True, allow_base64_fallback=True)` (also `sync_and_run(..., verify_uploads=True, allow_upload_fallback=True)`) to verify remote existence, byte count, and MD5 before setting `md5_verified=True`.
+   - Fallback to staged base64 append chunks never runs on `response_partial`, `maybe_sent`, HTTP 401/403, or `AccountRestrictedError`, and staging files are promoted via `os.replace` only after MD5 verification succeeds.
+5. **Detached jobs with persistent status JSON (`DetachedJobRunner`)**:
    - For long-running tasks across disconnects or restarts, use `DetachedJobRunner` and `JobState` (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `UNKNOWN`, `CANCELLED`) from `colab_mcp.agent`.
    - Status JSON is written atomically via temp file + `fsync` + `os.replace` (`JobStatusStore`) with transition validation (`InvalidJobTransitionError`).
    - Integrate `PollDiffLogger` via `runner.wait(poll_logger=...)` and fetch incremental logs via `runner.fetch_logs()`.
-5. **GPU fallback & VRAM guard (`nvidia-smi` actual GiB)**:
+6. **GPU fallback & VRAM guard (`nvidia-smi` actual GiB)**:
    - Use comma-separated fallback lists (`--gpu G4,A100,L4,T4`) or `accelerators=[...]`. Fallback triggers only on non-restriction capacity/availability errors (never on `AccountRestrictedError` or `TimeoutError`, avoiding restriction loops and double allocation).
    - `min_vram_gb` compares against `nvidia-smi` **actual GiB**, which is slightly lower than marketing GB:
      - **T4** (16 GB nominal): `~15.0 GiB` (use threshold `14`–`15`)
@@ -208,7 +212,7 @@ Register the zero-dependency stdio bridge in Claude Desktop, Claude Code, Cursor
      - **A100-40GB**: `~39.6–40.0 GiB`
      - **A100-80GB**: `~79.4–80.0 GiB` (use threshold `48`–`70` to reject 40GB A100)
    - `probe_hardware()` runs inside a self-deleting function so it does not pollute the kernel's global namespace, and caches results per runtime.
-6. **Sandbox file transfers for LLM agents**:
+7. **Sandbox file transfers for LLM agents**:
    - Always configure `allowed_local_dir` when exposing `colab_sync_and_run` to an LLM agent so prompt injection cannot read credentials or overwrite arbitrary host files.
-7. **No secret leakage**:
+8. **No secret leakage**:
    - Leave `--show-secrets` off in logs/CI. `ColabConfig.redact_secrets()` masks both JSON secret fields and `Bearer <token>` strings.

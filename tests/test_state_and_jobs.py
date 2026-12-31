@@ -122,13 +122,33 @@ class TestCircuitBreakerPersistence(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = os.path.join(tmpdir, "cb.json")
+            clock = _FakeClock(start=1_700_000_000.0)  # 2023-11-14T22:13:20Z
             with open(state_path, "w", encoding="utf-8") as f:
                 f.write("{corrupted json")
             err = io.StringIO()
             with patch("sys.stderr", err):
-                state = CircuitBreakerStore(state_path).load()
+                state = CircuitBreakerStore(state_path, clock=clock).load()
             self.assertFalse(state.circuit_open)
             self.assertIn("Failed to load state file", err.getvalue())
+            expected_q1 = f"{state_path}.corrupt.20231114T221320Z"
+            self.assertIn(expected_q1, err.getvalue())
+            self.assertFalse(os.path.exists(state_path))
+            self.assertTrue(os.path.isfile(expected_q1))
+            with open(expected_q1, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{corrupted json")
+
+            # Non-dict JSON at same timestamp gets .1 collision suffix
+            with open(state_path, "w", encoding="utf-8") as f:
+                f.write("[1, 2, 3]")
+            err2 = io.StringIO()
+            with patch("sys.stderr", err2):
+                state2 = CircuitBreakerStore(state_path, clock=clock).load()
+            self.assertFalse(state2.circuit_open)
+            expected_q2 = f"{expected_q1}.1"
+            self.assertIn(expected_q2, err2.getvalue())
+            self.assertTrue(os.path.isfile(expected_q2))
+            with open(expected_q2, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "[1, 2, 3]")
 
     @patch("time.sleep", return_value=None)
     @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")

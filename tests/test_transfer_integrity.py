@@ -277,6 +277,269 @@ class TestTransferIntegrity(unittest.TestCase):
         res_empty = harness.sync_and_run("print('no downloads')")
         self.assertEqual(res_empty["downloads"], [])
 
+    @patch("urllib.request.urlopen")
+    def test_stat_remote_file_via_http_200_and_404(self, mock_urlopen):
+        import urllib.error
+
+        payload = b"verified remote bytes"
+        expected_md5 = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+        ok_resp = MagicMock()
+        ok_resp.read.side_effect = [b"verified ", b"remote bytes", b""]
+        mock_urlopen.return_value.__enter__.return_value = ok_resp
+
+        stat_ok = JupyterProxy.stat_remote_file_via_http(
+            "https://rt.colab.google.com", "tok", "content/a.bin"
+        )
+        self.assertEqual(
+            stat_ok, {"exists": True, "bytes": len(payload), "md5": expected_md5}
+        )
+
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://rt.colab.google.com/files/content/missing.bin",
+            404,
+            "Not Found",
+            {},
+            None,
+        )
+        stat_missing = JupyterProxy.stat_remote_file_via_http(
+            "https://rt.colab.google.com", "tok", "content/missing.bin"
+        )
+        self.assertEqual(stat_missing, {"exists": False, "bytes": 0, "md5": None})
+
+    def test_verify_upload_landing_match_mismatch_truncation_missing(self):
+        expected_md5 = hashlib.md5(b"hello world", usedforsecurity=False).hexdigest()
+        receipt = TransferReceipt(
+            remote_path="content/h.txt",
+            local_path="/tmp/h.txt",
+            bytes=11,
+            md5=expected_md5,
+            expected_md5=None,
+            md5_verified=False,
+            byte_range=None,
+            content_length=11,
+        )
+
+        # Match
+        verified = JupyterProxy.verify_upload_landing(
+            receipt,
+            remote_stat_fn=lambda _p: {
+                "exists": True,
+                "bytes": 11,
+                "md5": expected_md5.upper(),
+            },
+        )
+        self.assertTrue(verified.md5_verified)
+        self.assertEqual(verified.expected_md5, expected_md5)
+
+        # Missing file
+        with self.assertRaises(TransportError) as ctx_miss:
+            JupyterProxy.verify_upload_landing(
+                receipt,
+                remote_stat_fn=lambda _p: {"exists": False, "bytes": 0, "md5": None},
+            )
+        self.assertEqual(ctx_miss.exception.phase, "response_partial")
+        self.assertEqual(ctx_miss.exception.received_bytes, 0)
+        self.assertEqual(ctx_miss.exception.expected_bytes, 11)
+
+        # Size truncation
+        with self.assertRaises(TransportError) as ctx_trunc:
+            JupyterProxy.verify_upload_landing(
+                receipt,
+                remote_stat_fn=lambda _p: {
+                    "exists": True,
+                    "bytes": 5,
+                    "md5": expected_md5,
+                },
+            )
+        self.assertEqual(ctx_trunc.exception.phase, "response_partial")
+        self.assertEqual(ctx_trunc.exception.received_bytes, 5)
+        self.assertEqual(ctx_trunc.exception.expected_bytes, 11)
+
+        # MD5 mismatch
+        bad_md5 = "0" * 32
+        with self.assertRaises(ChecksumMismatchError) as ctx_bad:
+            JupyterProxy.verify_upload_landing(
+                receipt,
+                remote_stat_fn=lambda _p: {"exists": True, "bytes": 11, "md5": bad_md5},
+            )
+        self.assertEqual(ctx_bad.exception.expected_md5, expected_md5)
+        self.assertEqual(ctx_bad.exception.actual_md5, bad_md5)
+        self.assertEqual(ctx_bad.exception.bytes_received, 11)
+
+    @patch("colab_mcp.jupyter_proxy.JupyterProxy.upload_file_path_detailed")
+    def test_upload_fallback_allowed_on_413_and_blocked_on_partial_or_restricted(
+        self, mock_put_detailed
+    ):
+        from colab_mcp.errors import AccountRestrictedError
+
+        expected_md5 = hashlib.md5(b"payload", usedforsecurity=False).hexdigest()
+        fallback_receipt = TransferReceipt(
+            remote_path="content/p.bin",
+            local_path="/tmp/p.bin",
+            bytes=7,
+            md5=expected_md5,
+            expected_md5=expected_md5,
+            md5_verified=True,
+            byte_range=None,
+            content_length=7,
+        )
+        fallback = MagicMock(return_value=fallback_receipt)
+
+        # HTTP 413 -> fallback allowed
+        mock_put_detailed.side_effect = TransportError(
+            "File upload failed [HTTP 413]: too large",
+            phase="server_error",
+            http_status=413,
+        )
+        res = JupyterProxy.upload_file_path_verified(
+            "https://rt.colab.google.com",
+            "tok",
+            "/tmp/p.bin",
+            "content/p.bin",
+            fallback_uploader=fallback,
+        )
+        self.assertTrue(res.md5_verified)
+        fallback.assert_called_once_with("/tmp/p.bin", "content/p.bin")
+
+        # response_partial -> NEVER fall back or overwrite blindly
+        fallback.reset_mock()
+        mock_put_detailed.side_effect = TransportError(
+            "Incomplete response during file upload",
+            phase="response_partial",
+            partial_bytes=3,
+        )
+        with self.assertRaises(TransportError) as ctx_partial:
+            JupyterProxy.upload_file_path_verified(
+                "https://rt.colab.google.com",
+                "tok",
+                "/tmp/p.bin",
+                "content/p.bin",
+                fallback_uploader=fallback,
+            )
+        self.assertEqual(ctx_partial.exception.phase, "response_partial")
+        fallback.assert_not_called()
+
+        # AccountRestrictedError -> NEVER fall back
+        mock_put_detailed.side_effect = AccountRestrictedError(
+            "DENYLISTED", http_status=503, body="DENYLISTED"
+        )
+        with self.assertRaises(AccountRestrictedError):
+            JupyterProxy.upload_file_path_verified(
+                "https://rt.colab.google.com",
+                "tok",
+                "/tmp/p.bin",
+                "content/p.bin",
+                fallback_uploader=fallback,
+            )
+        fallback.assert_not_called()
+
+    @patch("colab_mcp.jupyter_proxy.JupyterProxy.upload_file_path_detailed")
+    def test_harness_base64_chunk_fallback_end_to_end_and_mid_chunk_abort(
+        self, mock_put_detailed
+    ):
+        data = b"0123456789ABCDEF"
+        expected_md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "big.bin")
+            with open(src, "wb") as f:
+                f.write(data)
+
+            harness = ColabAgentHarness(
+                access_token="fake-token", allowed_local_dir=tmpdir
+            )
+            harness.active_runtime = "runtimes/rt-1"
+            harness.active_session = "runtimes/rt-1/sessions/s-1"
+            harness.runtime_connection = {
+                "url": "https://rt.colab.google.com",
+                "token": "proxy-tok",
+            }
+
+            # 1) Direct PUT 413 -> base64 chunks (6+6+4) -> verify staging -> promote
+            mock_put_detailed.side_effect = TransportError(
+                "File upload failed [HTTP 413]: Payload Too Large",
+                phase="server_error",
+                http_status=413,
+            )
+            exec_outputs = [
+                {"status": "SUCCESS", "stdout": '__COLAB_B64_CHUNK__:{"total_bytes": 6}\n'},
+                {"status": "SUCCESS", "stdout": '__COLAB_B64_CHUNK__:{"total_bytes": 12}\n'},
+                {"status": "SUCCESS", "stdout": '__COLAB_B64_CHUNK__:{"total_bytes": 16}\n'},
+                {
+                    "status": "SUCCESS",
+                    "stdout": f'__COLAB_UPLOAD_VERIFY__:{{"exists": true, "bytes": 16, "md5": "{expected_md5}"}}\n',
+                },
+                {"status": "SUCCESS", "stdout": '__COLAB_B64_PROMOTE__:{"promoted": true}\n'},
+            ]
+            with patch.object(harness, "execute", side_effect=exec_outputs) as mock_exec:
+                receipt = harness.upload_file(
+                    src,
+                    "content/big.bin",
+                    verify_landing=True,
+                    allow_base64_fallback=True,
+                    base64_chunk_size=6,
+                )
+            self.assertTrue(receipt.md5_verified)
+            self.assertEqual(receipt.bytes, 16)
+            self.assertEqual(receipt.md5, expected_md5)
+            self.assertEqual(mock_exec.call_count, 5)
+
+            # 2) Ambiguous UNKNOWN mid-chunk -> aborts immediately without promote
+            with patch.object(
+                harness,
+                "execute",
+                side_effect=[
+                    {"status": "SUCCESS", "stdout": '__COLAB_B64_CHUNK__:{"total_bytes": 6}\n'},
+                    {"status": "UNKNOWN", "error": {"value": "timeout"}},
+                ],
+            ) as mock_exec_abort:
+                with self.assertRaises(TransportError) as ctx_abort:
+                    harness.upload_file_via_base64_chunks(
+                        src, "content/big.bin", chunk_size=6
+                    )
+            self.assertEqual(ctx_abort.exception.phase, "response_partial")
+            self.assertEqual(ctx_abort.exception.received_bytes, 6)
+            self.assertEqual(mock_exec_abort.call_count, 2)
+
+            # 3) Staging MD5 mismatch -> raises ChecksumMismatchError without promote
+            with patch.object(
+                harness,
+                "execute",
+                side_effect=[
+                    {"status": "SUCCESS", "stdout": '__COLAB_B64_CHUNK__:{"total_bytes": 16}\n'},
+                    {
+                        "status": "SUCCESS",
+                        "stdout": f'__COLAB_UPLOAD_VERIFY__:{{"exists": true, "bytes": 16, "md5": "{"f" * 32}"}}\n',
+                    },
+                ],
+            ) as mock_exec_bad:
+                with self.assertRaises(ChecksumMismatchError):
+                    harness.upload_file_via_base64_chunks(
+                        src, "content/big.bin", chunk_size=64
+                    )
+            self.assertEqual(mock_exec_bad.call_count, 2)
+
+            # 4) sync_and_run(..., verify_uploads=True, allow_upload_fallback=True) returns uploads receipt
+            with (
+                patch.object(harness, "upload_file", return_value=receipt) as mock_up,
+                patch.object(
+                    harness, "execute", return_value={"status": "SUCCESS", "output": "ok"}
+                ),
+            ):
+                res = harness.sync_and_run(
+                    "print('ok')",
+                    upload_files={src: "content/big.bin"},
+                    verify_uploads=True,
+                    allow_upload_fallback=True,
+                )
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(res["uploads"], [asdict(receipt)])
+            mock_up.assert_called_once_with(
+                os.path.realpath(src),
+                "content/big.bin",
+                verify_landing=True,
+                allow_base64_fallback=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
