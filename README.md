@@ -39,9 +39,11 @@ Standard-library Python client, runtime proxy, stdio MCP bridge, and CLI for int
 - **Shared HTTP Helper (`colab_mcp/_http.py`)**: Centralizes URL validation, `x-goog-user-project` injection, 1x HTTP 401 token refresh retry, `HTTPStatusError`, `AccountRestrictedError` detection (`outcome: 5` / `DENYLISTED`), and HTTP 503 / restriction `api_error_hint()` warnings across `api.py`, `mcp_client.py`, and `mcp_proxy.py`.
 - **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: Direct file transfer via `upload_file_path` / `upload_file_path_verified` / `download_file_to_path` (streaming I/O) and `upload_file` / `download_file`. Supports percent-encoded remote paths, automatic remote and local parent directory creation, atomic downloads (`tempfile` + `os.replace`), 30 MB chunked uploads, HTTP `Range` downloads, server-side upload landing verification (`verify_upload_landing` / `stat_remote_file_via_http`), and safe non-retry guards on `response_partial` (with optional staged base64 append fallback via `ColabAgentHarness.upload_file(..., allow_base64_fallback=True)`).
 - **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: Runtime lifecycle helper supporting CPU (`NONE`), GPU (`T4`, `L4`, `G4`, `A100`, `H100`), and TPU (`V5E1`, `V6E1`). Supports ordered fallback accelerators (`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`), `validate_spec=True` eligibility skipping, unhealthy state filtering (`DELETING`, `FAILED`, etc.), `shape`-matched reuse, runtime ownership tracking (`_owns_runtime`), namespace-isolated and per-runtime-cached `nvidia-smi` hardware probing (`probe_hardware()`) with `min_vram_gb` guard, `allowed_local_dir` file transfer sandboxing, fallback pacing (`fallback_delay_seconds=2.0`) and `outcome: 5` / `DENYLISTED` or consecutive HTTP 503 circuit breaker (`max_consecutive_503=2`, `AccountRestrictedError`), configurable `timeout` with idempotency-guarded retries, proxy token refresh, and long-output truncation.
+- **Persistent State (`colab_mcp/state.py`)**: `atomic_write_json` (temp file + `chmod 0600` + `fsync` + `os.replace`), POSIX `file_lock`, and `CircuitBreakerStore` for cross-process circuit-breaker state (cooldown auto-expiry only for consecutive-503 trips; corrupted JSON quarantined to `<path>.corrupt.<UTC timestamp>`).
+- **Detached Jobs (`colab_mcp/agent/jobs.py`)**: `JobState` state machine with validated transitions, atomic `JobStatusStore`, and `DetachedJobRunner` (`launch` / `poll` / `wait` / `fetch_logs` / `cancel`) for long-running jobs that survive disconnects and process restarts.
 - **Tool Schemas & Dispatcher (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`, `to_anthropic_tools()`, and `execute_agent_tool()`, exposing `fallback_accelerators`, `min_vram_gb`, and `shape` on `colab_run_code` / `colab_sync_and_run`.
 - **Stdio MCP Proxy (`colab_mcp/mcp_proxy.py`)**: Forwards JSON-RPC 2.0 over stdin/stdout to `COLAB_MCP_ENDPOINT` (default `https://colaboratory.googleapis.com/mcp`), skips token lookup for unauthenticated methods (`initialize`, `notifications/initialized`, `tools/list`, `ping`), forwards `Mcp-Session-Id`, retries once on HTTP 401, emits JSON-RPC `-32700` on invalid JSON input, and returns JSON-RPC `-32000` with `error.data.http_status` (plus `account_restricted: true` and `retryable: false` on restriction errors) on upstream HTTP errors.
-- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`. Separates progress logs (`stderr`) from pure JSON output (`stdout`, pipeable to `jq`), redacts sensitive fields and `Bearer <token>` values by default (`--show-secrets` overrides), enforces mutually exclusive hardware flags, supports comma-separated fallback lists on `runtimes create` / `agent run`, and provides `--timeout`, `--min-vram-gb`, `--fallback-delay`, and `--max-consecutive-503`.
+- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`. Separates progress logs (`stderr`) from pure JSON output (`stdout`, pipeable to `jq`), redacts sensitive fields and `Bearer <token>` values by default (`--show-secrets` overrides), enforces mutually exclusive hardware flags, supports comma-separated fallback lists on `runtimes create` / `agent run`, and provides `--timeout`, `--min-vram-gb`, `--fallback-delay`, `--max-consecutive-503`, persistent circuit-breaker controls (`circuit status|reset`, `--circuit-state-path`, `--no-circuit-state`, `--circuit-cooldown`), and `files upload --verify`.
 
 ---
 
@@ -120,6 +122,7 @@ with ColabAgentHarness(
     validate_spec=True,
     timeout=120,
     allowed_local_dir="./workspace",
+    persist_circuit_state=True,  # share circuit-breaker state with colab-cli
 ) as agent:
     agent.ensure_runtime(
         accelerators=["G4", "A100", "L4", "T4"],
@@ -174,10 +177,10 @@ For long-running jobs that must survive disconnects or process restarts, `colab_
 ```python
 from colab_mcp.agent import ColabAgentHarness, DetachedJobRunner, PollDiffLogger
 
-with ColabAgentHarness(auto_teardown=False) as harness:
+with ColabAgentHarness(auto_teardown=False, persist_circuit_state=True) as harness:
     runner = DetachedJobRunner(harness, "./state/job_status.json")
     runner.launch("print('training started')", accelerator="T4")
-    with PollDiffLogger(open("./state/poll.log", "a", encoding="utf-8")) as poll_log:
+    with open("./state/poll.log", "a", encoding="utf-8") as f, PollDiffLogger(f) as poll_log:
         final_record = runner.wait(poll_interval=5.0, poll_logger=poll_log)
     logs = runner.fetch_logs()
     print(final_record.state, final_record.exit_code, logs["content"])
@@ -281,7 +284,7 @@ colab-cli exec --session <SESSION_NAME> -c "print('hello')" --timeout 120
 colab-cli sessions delete <SESSION_NAME>
 
 # Streaming file transfer (creates missing local parent dirs; atomic download write)
-colab-cli files upload <RUNTIME_NAME> ./local.bin content/remote.bin
+colab-cli files upload <RUNTIME_NAME> ./local.bin content/remote.bin --verify  # size + MD5 landing check
 colab-cli files download <RUNTIME_NAME> content/remote.bin ./outputs/downloaded.bin
 
 # Agent one-liner & schemas (mutually exclusive: --cpu / --gpu / --tpu)

@@ -15,7 +15,7 @@ Usage:
   colab-cli sessions list RUNTIME_NAME
   colab-cli sessions delete SESSION_NAME
   colab-cli exec (--session SESSION | --runtime RUNTIME) (-c CODE | -f FILE) [--timeout SECONDS]
-  colab-cli files upload RUNTIME_NAME LOCAL_FILE REMOTE_PATH
+  colab-cli files upload RUNTIME_NAME LOCAL_FILE REMOTE_PATH [--verify]
   colab-cli files download RUNTIME_NAME REMOTE_PATH LOCAL_FILE
   colab-cli circuit (status | reset) [--circuit-state-path PATH] [--circuit-cooldown SECONDS]
   colab-cli agent run [--cpu | --gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE]

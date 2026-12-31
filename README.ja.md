@@ -39,9 +39,11 @@ Google Colab Hosted MCP エンドポイント（`https://colaboratory.googleapis
 - **共通 HTTP ヘルパー (`colab_mcp/_http.py`)**: URL 検証、`x-goog-user-project` 付与、HTTP 401 時 1 回リフレッシュリトライ、`HTTPStatusError`・`AccountRestrictedError`（`outcome: 5` / `DENYLISTED`）送出、および HTTP 503 / 制限検知時の `api_error_hint()` 警告を `api.py` / `mcp_client.py` / `mcp_proxy.py` で共通化しています。
 - **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: `upload_file_path` / `upload_file_path_verified` / `download_file_to_path`（ストリーミング I/O）および `upload_file` / `download_file` による直接ファイル転送。パスの URL パーセントエンコード、リモート／ローカル親ディレクトリの自動作成、一時ファイル＋`os.replace` によるアトミックダウンロード、30 MB チャンク分割アップロード、HTTP `Range` ダウンロード、アップロード着弾検証（`verify_upload_landing` / `stat_remote_file_via_http`）、および `response_partial` 非再送ガード（任意のステージング base64 追記フォールバックは `ColabAgentHarness.upload_file(..., allow_base64_fallback=True)`）に対応しています。
 - **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: CPU (`NONE`) / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`V5E1`, `V6E1`) のライフサイクル管理。カンマ区切り／リストによるフォールバック指定（`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`）、`validate_spec=True` による非対象スペックのスキップ、異常状態（`DELETING`, `FAILED` 等）の除外、`shape` 一致再利用、所有権フラグ（`_owns_runtime`）による共有ランタイムの誤削除防止、名前空間非汚染・キャッシュ付き `nvidia-smi` 実測プローブ（`probe_hardware()`）と `min_vram_gb` ガード、`allowed_local_dir` サンドボックス、フォールバック間隔（`fallback_delay_seconds=2.0`）および `outcome: 5` / `DENYLISTED`・連続 HTTP 503 サーキットブレーカー（`max_consecutive_503=2`, `AccountRestrictedError`）、`timeout` 設定と冪等性ガード付きリトライ、プロキシトークン自動再取得、長出力トランケーションを行います。
+- **永続状態 (`colab_mcp/state.py`)**: `atomic_write_json`（一時ファイル + `chmod 0600` + `fsync` + `os.replace`）、POSIX `file_lock`、およびプロセス跨ぎサーキットブレーカー状態を保存する `CircuitBreakerStore`（クールダウン自動解除は連続 503 遮断時のみ、破損 JSON は `<path>.corrupt.<UTCタイムスタンプ>` へ退避）。
+- **デタッチジョブ (`colab_mcp/agent/jobs.py`)**: 遷移検証付き `JobState` 状態機械、原子的 `JobStatusStore`、切断・プロセス再起動を跨ぐ長時間ジョブ向け `DetachedJobRunner`（`launch` / `poll` / `wait` / `fetch_logs` / `cancel`）。
 - **ツールスキーマ & ディスパッチャ (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`、`to_anthropic_tools()`、`execute_agent_tool()` を提供し、`colab_run_code` / `colab_sync_and_run` に `fallback_accelerators`・`min_vram_gb`・`shape` を露出しています。
 - **Stdio MCP プロキシ (`colab_mcp/mcp_proxy.py`)**: 標準入出力上の JSON-RPC 2.0 を `COLAB_MCP_ENDPOINT`（既定 `https://colaboratory.googleapis.com/mcp`）へ転送します。認証不要メソッド（`initialize`, `notifications/initialized`, `tools/list`, `ping`）ではトークン解決をスキップし、`Mcp-Session-Id` 転送、401 時リフレッシュリトライ、不正 JSON 受信時の `-32700` Parse Error 返却、上流 HTTP エラー時の JSON-RPC `-32000`（`error.data.http_status` 付き、制限検知時は `account_restricted: true`・`retryable: false`）返却を行います。
-- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`。進捗ログ（`stderr`）と純粋な JSON 出力（`stdout`、`jq` 連携可）を分離し、既定で機密フィールドおよび `Bearer <token>` をマスク表示します（`--show-secrets` で解除）。ハードウェア指定フラグの排他制御、`runtimes create` / `agent run` のカンマ区切りフォールバック、`--timeout`、`--min-vram-gb`、`--fallback-delay`、`--max-consecutive-503` に対応しています。
+- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`。進捗ログ（`stderr`）と純粋な JSON 出力（`stdout`、`jq` 連携可）を分離し、既定で機密フィールドおよび `Bearer <token>` をマスク表示します（`--show-secrets` で解除）。ハードウェア指定フラグの排他制御、`runtimes create` / `agent run` のカンマ区切りフォールバック、`--timeout`、`--min-vram-gb`、`--fallback-delay`、`--max-consecutive-503`、永続サーキットブレーカー操作（`circuit status|reset`、`--circuit-state-path`、`--no-circuit-state`、`--circuit-cooldown`）、`files upload --verify` に対応しています。
 
 ---
 
@@ -120,6 +122,7 @@ with ColabAgentHarness(
     validate_spec=True,
     timeout=120,
     allowed_local_dir="./workspace",
+    persist_circuit_state=True,  # colab-cli とサーキットブレーカー状態を共有
 ) as agent:
     agent.ensure_runtime(
         accelerators=["G4", "A100", "L4", "T4"],
@@ -173,10 +176,10 @@ except AccountRestrictedError as e:
 ```python
 from colab_mcp.agent import ColabAgentHarness, DetachedJobRunner, PollDiffLogger
 
-with ColabAgentHarness(auto_teardown=False) as harness:
+with ColabAgentHarness(auto_teardown=False, persist_circuit_state=True) as harness:
     runner = DetachedJobRunner(harness, "./state/job_status.json")
     runner.launch("print('training started')", accelerator="T4")
-    with PollDiffLogger(open("./state/poll.log", "a", encoding="utf-8")) as poll_log:
+    with open("./state/poll.log", "a", encoding="utf-8") as f, PollDiffLogger(f) as poll_log:
         final_record = runner.wait(poll_interval=5.0, poll_logger=poll_log)
     logs = runner.fetch_logs()
     print(final_record.state, final_record.exit_code, logs["content"])
@@ -280,7 +283,7 @@ colab-cli exec --session <SESSION_NAME> -c "print('hello')" --timeout 120
 colab-cli sessions delete <SESSION_NAME>
 
 # ストリーミングファイル転送（ローカル親ディレクトリ自動作成＋アトミック書き込み）
-colab-cli files upload <RUNTIME_NAME> ./local.bin content/remote.bin
+colab-cli files upload <RUNTIME_NAME> ./local.bin content/remote.bin --verify  # サイズ + MD5 着弾検証
 colab-cli files download <RUNTIME_NAME> content/remote.bin ./outputs/downloaded.bin
 
 # 自律実行ワンライナーとツール定義出力（--cpu / --gpu / --tpu は排他）
