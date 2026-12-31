@@ -9,17 +9,26 @@
 6. コンテキストマネージャ終了時に所有ランタイムを自動解放（teardown）する
 """
 
+import sys
+
+from colab_mcp import AccountRestrictedError
 from colab_mcp.agent import ColabAgentHarness
 
 
 def main():
     # with 構文と auto_teardown=True により、完了・例外時ともにクラウド資源を確実に解放する
-    with ColabAgentHarness(auto_teardown=True, default_accelerator="T4") as agent:
-        print("[エージェント] T4 GPU ランタイムを準備しています...")
-        rt = agent.ensure_runtime(accelerator="T4")
-        print(f"[エージェント] 利用ランタイム: {rt}")
+    try:
+        with ColabAgentHarness(
+            auto_teardown=True,
+            default_accelerator="T4",
+            fallback_delay_seconds=2.0,
+            max_consecutive_503=2,
+        ) as agent:
+            print("[エージェント] T4 GPU ランタイムを準備しています...")
+            rt = agent.ensure_runtime(accelerator="T4")
+            print(f"[エージェント] 利用ランタイム: {rt}")
 
-        train_code = """
+            train_code = """
 import torch
 import torch.nn as nn
 
@@ -35,12 +44,20 @@ y = linear(x).sum()
 y.backward()
 print("学習ステップが完了しました。")
 """
-        print("[エージェント] 学習タスクを実行中...")
-        result = agent.execute(train_code)
+            print("[エージェント] 学習タスクを実行中...")
+            result = agent.execute(train_code)
 
-        print("\n[エージェント] 実行結果:")
-        print("ステータス:", result["status"])
-        print("出力:\n", result.get("output"))
+            print("\n[エージェント] 実行結果:")
+            print("ステータス:", result["status"])
+            print("出力:\n", result.get("output"))
+    except AccountRestrictedError as e:
+        # outcome: 5 / DENYLISTED や連続 HTTP 503 を検知したらリトライせず即停止する
+        print(
+            "[エージェント] 警告: アカウント制限または連続 HTTP 503 を検知したため停止します。"
+            f"\n詳細: {e}\nブラウザで https://colab.research.google.com を確認してください。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

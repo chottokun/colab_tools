@@ -5,15 +5,21 @@ Usage:
   colab-cli subscription
   colab-cli specs
   colab-cli runtimes list
-  colab-cli runtimes create [--gpu ACCELERATOR] [--shape SHAPE] [--id ID]
+  colab-cli runtimes create [--gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE] [--id ID]
+                            [--fallback-delay SECONDS] [--max-consecutive-503 N]
   colab-cli runtimes get RUNTIME_NAME
   colab-cli runtimes delete RUNTIME_NAME
   colab-cli sessions create RUNTIME_NAME [--id SESSION_ID]
   colab-cli sessions list RUNTIME_NAME
   colab-cli sessions delete SESSION_NAME
-  colab-cli exec (--session SESSION | --runtime RUNTIME) (-c CODE | -f FILE)
+  colab-cli exec (--session SESSION | --runtime RUNTIME) (-c CODE | -f FILE) [--timeout SECONDS]
   colab-cli files upload RUNTIME_NAME LOCAL_FILE REMOTE_PATH
   colab-cli files download RUNTIME_NAME REMOTE_PATH LOCAL_FILE
+  colab-cli agent run [--cpu | --gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE]
+                      [--min-vram-gb GB] [--validate-spec] [--teardown]
+                      [--timeout SECONDS] [--fallback-delay SECONDS] [--max-consecutive-503 N]
+                      (-c CODE | -f FILE)
+  colab-cli agent tools [--format openai|anthropic|raw]
   colab-cli proxy
 """
 

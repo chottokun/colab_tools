@@ -35,7 +35,7 @@ colab-cli subscription
 colab-cli specs
 
 # Create runtime (mutually exclusive: --gpu or --tpu; supports comma-separated fallback; omit for CPU)
-RT=$(colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem | jq -r '.result.structuredContent.name')
+RT=$(colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem --fallback-delay 2.0 --max-consecutive-503 2 | jq -r '.result.structuredContent.name')
 
 # List / inspect runtimes (secrets redacted by default; pass --show-secrets only when needed)
 colab-cli runtimes list
@@ -49,8 +49,8 @@ colab-cli exec --runtime "$RT" -f script.py
 colab-cli files upload "$RT" ./data.csv content/data.csv
 colab-cli files download "$RT" content/model.pt ./outputs/model.pt
 
-# Autonomous agent runner (fallback list + nvidia-smi VRAM guard + auto-teardown)
-colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 -f train.py --validate-spec --teardown --timeout 120
+# Autonomous agent runner (fallback list + nvidia-smi VRAM guard + circuit breaker + auto-teardown)
+colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --fallback-delay 2.0 --max-consecutive-503 2 -f train.py --validate-spec --teardown --timeout 120
 colab-cli agent run --cpu -c "print(1 + 1)"
 
 # Export LLM tool schemas (openai / anthropic / raw)
@@ -63,26 +63,33 @@ colab-cli runtimes delete "$RT"
 ## Python Harness (`ColabAgentHarness`)
 
 ```python
+from colab_mcp import AccountRestrictedError
 from colab_mcp.agent.runner import ColabAgentHarness
 
-with ColabAgentHarness(
-    auto_teardown=True,
-    default_accelerator="L4",
-    validate_spec=True,
-    timeout=120,
-    allowed_local_dir="./workspace",  # restrict upload/download paths to this directory
-) as harness:
-    harness.ensure_runtime(
-        accelerators=["G4", "A100", "L4", "T4"],
-        shape="SHAPE_HIGHMEM",
-        min_vram_gb=48.0,  # verifies actual nvidia-smi GiB; tears down owned runtime if unmet
-    )
-    print("Hardware:", harness.last_hardware_probe)
-    res = harness.sync_and_run(
-        code="print('training complete')",
-        upload_files={"./workspace/data.csv": "content/data.csv"},
-        download_files={"content/out.json": "./workspace/out.json"},
-    )
+try:
+    with ColabAgentHarness(
+        auto_teardown=True,
+        default_accelerator="L4",
+        validate_spec=True,
+        timeout=120,
+        allowed_local_dir="./workspace",  # restrict upload/download paths to this directory
+        fallback_delay_seconds=2.0,
+        max_consecutive_503=2,
+    ) as harness:
+        harness.ensure_runtime(
+            accelerators=["G4", "A100", "L4", "T4"],
+            shape="SHAPE_HIGHMEM",
+            min_vram_gb=48.0,  # verifies actual nvidia-smi GiB; tears down owned runtime if unmet
+        )
+        print("Hardware:", harness.last_hardware_probe)
+        res = harness.sync_and_run(
+            code="print('training complete')",
+            upload_files={"./workspace/data.csv": "content/data.csv"},
+            download_files={"content/out.json": "./workspace/out.json"},
+        )
+except AccountRestrictedError as e:
+    # Stop immediately; do NOT retry. Check https://colab.research.google.com in a browser.
+    raise SystemExit(f"Account restricted or circuit open: {e}")
 ```
 
 ## LLM Tool Calling Integration
