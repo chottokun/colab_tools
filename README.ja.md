@@ -36,12 +36,12 @@ Google Colab Hosted MCP エンドポイント（`https://colaboratory.googleapis
 
 - **`ColabMCPClient` (`colab_mcp/mcp_client.py`)**: Streamable HTTP（JSON / SSE）対応の JSON-RPC 2.0 クライアント。`COLAB_MCP_ENDPOINT` による上書き、クオータプロジェクトの `x-goog-user-project` 付与、HTTP 401 時の ADC 自動リフレッシュリトライ（および `list_tools()` のエラーハンドリング）を行います。
 - **`ColabRESTClient` (`colab_mcp/api.py`)**: `/v1beta`（`subscription`, `runtimespecs`, `runtimes`）および `/v1/operations` ポーリング（`list_operations`, `get_operation`, `wait_operation`, `create_runtime(..., wait=True)`, `delete_runtime(..., wait=True)`）に対応した REST クライアント。
-- **共通 HTTP ヘルパー (`colab_mcp/_http.py`)**: URL 検証、`x-goog-user-project` 付与、HTTP 401 時 1 回リフレッシュリトライ、`HTTPStatusError` 送出を `api.py` / `mcp_client.py` / `mcp_proxy.py` で共通化しています。
+- **共通 HTTP ヘルパー (`colab_mcp/_http.py`)**: URL 検証、`x-goog-user-project` 付与、HTTP 401 時 1 回リフレッシュリトライ、`HTTPStatusError`・`AccountRestrictedError`（`outcome: 5` / `DENYLISTED`）送出、および HTTP 503 / 制限検知時の `api_error_hint()` 警告を `api.py` / `mcp_client.py` / `mcp_proxy.py` で共通化しています。
 - **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: `upload_file_path` / `download_file_to_path`（ストリーミング I/O）および `upload_file` / `download_file` による直接ファイル転送。パスの URL パーセントエンコード、リモート／ローカル親ディレクトリの自動作成、一時ファイル＋`os.replace` によるアトミックダウンロード、30 MB チャンク分割アップロード、HTTP `Range` ダウンロードに対応しています。
-- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: CPU (`NONE`) / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`V5E1`, `V6E1`) のライフサイクル管理。カンマ区切り／リストによるフォールバック指定（`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`）、`validate_spec=True` による非対象スペックのスキップ、異常状態（`DELETING`, `FAILED` 等）の除外、`shape` 一致再利用、所有権フラグ（`_owns_runtime`）による共有ランタイムの誤削除防止、名前空間非汚染・キャッシュ付き `nvidia-smi` 実測プローブ（`probe_hardware()`）と `min_vram_gb` ガード、`allowed_local_dir` サンドボックス、`timeout` 設定と `TimeoutError`/`URLError` リトライ、プロキシトークン自動再取得、長出力トランケーションを行います。
+- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: CPU (`NONE`) / GPU (`T4`, `L4`, `G4`, `A100`, `H100`) / TPU (`V5E1`, `V6E1`) のライフサイクル管理。カンマ区切り／リストによるフォールバック指定（`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`）、`validate_spec=True` による非対象スペックのスキップ、異常状態（`DELETING`, `FAILED` 等）の除外、`shape` 一致再利用、所有権フラグ（`_owns_runtime`）による共有ランタイムの誤削除防止、名前空間非汚染・キャッシュ付き `nvidia-smi` 実測プローブ（`probe_hardware()`）と `min_vram_gb` ガード、`allowed_local_dir` サンドボックス、フォールバック間隔（`fallback_delay_seconds=2.0`）および `outcome: 5` / `DENYLISTED`・連続 HTTP 503 サーキットブレーカー（`max_consecutive_503=2`, `AccountRestrictedError`）、`timeout` 設定と冪等性ガード付きリトライ、プロキシトークン自動再取得、長出力トランケーションを行います。
 - **ツールスキーマ & ディスパッチャ (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`、`to_anthropic_tools()`、`execute_agent_tool()` を提供し、`colab_run_code` / `colab_sync_and_run` に `fallback_accelerators`・`min_vram_gb`・`shape` を露出しています。
-- **Stdio MCP プロキシ (`colab_mcp/mcp_proxy.py`)**: 標準入出力上の JSON-RPC 2.0 を `COLAB_MCP_ENDPOINT`（既定 `https://colaboratory.googleapis.com/mcp`）へ転送します。認証不要メソッド（`initialize`, `notifications/initialized`, `tools/list`, `ping`）ではトークン解決をスキップし、`Mcp-Session-Id` 転送、401 時リフレッシュリトライ、不正 JSON 受信時の `-32700` Parse Error 返却、上流 HTTP エラー時の JSON-RPC `-32000`（`error.data.http_status` 付き）返却を行います。
-- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`。進捗ログ（`stderr`）と純粋な JSON 出力（`stdout`、`jq` 連携可）を分離し、既定で機密フィールドおよび `Bearer <token>` をマスク表示します（`--show-secrets` で解除）。ハードウェア指定フラグの排他制御、`runtimes create` / `agent run` のカンマ区切りフォールバック、`--timeout`、`--min-vram-gb` に対応しています。
+- **Stdio MCP プロキシ (`colab_mcp/mcp_proxy.py`)**: 標準入出力上の JSON-RPC 2.0 を `COLAB_MCP_ENDPOINT`（既定 `https://colaboratory.googleapis.com/mcp`）へ転送します。認証不要メソッド（`initialize`, `notifications/initialized`, `tools/list`, `ping`）ではトークン解決をスキップし、`Mcp-Session-Id` 転送、401 時リフレッシュリトライ、不正 JSON 受信時の `-32700` Parse Error 返却、上流 HTTP エラー時の JSON-RPC `-32000`（`error.data.http_status` 付き、制限検知時は `account_restricted: true`・`retryable: false`）返却を行います。
+- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`。進捗ログ（`stderr`）と純粋な JSON 出力（`stdout`、`jq` 連携可）を分離し、既定で機密フィールドおよび `Bearer <token>` をマスク表示します（`--show-secrets` で解除）。ハードウェア指定フラグの排他制御、`runtimes create` / `agent run` のカンマ区切りフォールバック、`--timeout`、`--min-vram-gb`、`--fallback-delay`、`--max-consecutive-503` に対応しています。
 
 ---
 
@@ -132,6 +132,30 @@ with ColabAgentHarness(
 
 > **`min_vram_gb` の目安**: `probe_hardware()` は `nvidia-smi` の**実測 GiB** を返すため、公称 GB よりわずかに小さくなります（T4 `~15.0 GiB`、L4 `~22.5 GiB`、A100-40GB `~39.6–40.0 GiB`、A100-80GB `~79.4–80.0 GiB`）。L4 狙いなら `20`〜`22`、40GB A100 を弾いて 80GB を狙うなら `48`〜`70` を指定してください。
 
+#### アカウント制限・HTTP 503 サーキットブレーカー
+
+Colab の `HTTP 503` は一時的な在庫不足だけでなく、アカウント制限（`outcome: 5` / `DENYLISTED`）の場合があります。`ColabAgentHarness` はフォールバック間に待機（`fallback_delay_seconds=2.0`）を入れ、制限シグナル検知時または連続 503 が上限（`max_consecutive_503=2`）に達するとサーキットブレーカーを開いて以後の割り当てを遮断します。
+
+```python
+from colab_mcp import AccountRestrictedError
+from colab_mcp.agent import ColabAgentHarness
+
+try:
+    with ColabAgentHarness(
+        auto_teardown=True,
+        fallback_delay_seconds=2.0,
+        max_consecutive_503=2,
+    ) as agent:
+        agent.ensure_runtime(accelerators=["G4", "A100", "L4", "T4"])
+        result = agent.execute("print('ok')")
+        if result.get("error", {}).get("account_restricted"):
+            raise RuntimeError(f"ブラウザで Colab を確認してください: {result['error']}")
+except AccountRestrictedError as e:
+    # ループで再試行せず即停止し、https://colab.research.google.com を確認する
+    # 確認・解除後のみ agent.reset_circuit_breaker() で手動リセット可能
+    raise SystemExit(f"制限検知またはサーキットブレーカー作動 ({agent.circuit_open}): {e}")
+```
+
 #### ファイル同期と実行
 
 ```python
@@ -213,7 +237,7 @@ colab-cli specs
 
 # ランタイム操作（connectionInfo.token は既定で ***REDACTED*** にマスク表示）
 colab-cli runtimes list
-colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem | jq .
+colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem --fallback-delay 2.0 --max-consecutive-503 2 | jq .
 colab-cli runtimes get <RUNTIME_NAME>          # 生トークンが必要な場合のみ --show-secrets を指定
 colab-cli runtimes delete <RUNTIME_NAME>
 
@@ -229,7 +253,7 @@ colab-cli files download <RUNTIME_NAME> content/remote.bin ./outputs/downloaded.
 
 # 自律実行ワンライナーとツール定義出力（--cpu / --gpu / --tpu は排他）
 colab-cli agent run --cpu --validate-spec --teardown -c "print('CPU OK')"
-colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --teardown --timeout 120 -f train.py
+colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --fallback-delay 2.0 --max-consecutive-503 2 --teardown --timeout 120 -f train.py
 colab-cli agent tools --format openai
 colab-cli agent tools --format anthropic
 
@@ -269,6 +293,7 @@ ADC 自動更新を利用する場合、`COLAB_QUOTA_PROJECT` のみを指定す
 - **ファイル転送サンドボックス (`allowed_local_dir`)**: `os.path.realpath()` と `os.path.commonpath()` により、エージェントの `upload_files` / `download_files` を指定ディレクトリ配下に制限し、`../` トラバーサルや外部シンボリックリンクを拒否します。
 - **スレッドセーフな設定キャッシュ**: `ColabConfig` のトークンキャッシュおよび `.env` 読み込みを `threading.RLock` で保護しています。
 - **作業ディレクトリ `.env` の無効化**: `COLAB_IGNORE_CWD_DOTENV=1` を指定すると、カレントディレクトリの `.env` / `.env.colab` を読み込みません。
+- **HTTP 503 / アカウント制限サーキットブレーカー**: `outcome: 5` や `DENYLISTED` 等の制限シグナル検知時は `AccountRestrictedError`（`retryable=False`）を送出し、フォールバックやリトライを即停止してサーキットブレーカーを開きます（連続 503 上限 `--max-consecutive-503` 既定 `2`、フォールバック間隔 `--fallback-delay` 既定 `2.0` 秒）。公式 `colab` CLI 併用時は [`skills/colab-operator/SKILL.md`](skills/colab-operator/SKILL.md) に従い `google-colab-cli >= 0.8.1` で `COLAB_CLI_ASSIGN_RETRIES=0` と `--logtostderr` を指定してください。
 - **静的解析**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) で `ruff`、`mypy`、`bandit -r colab_mcp` および `pip-audit` を実行しています。
 
 ---

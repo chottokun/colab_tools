@@ -5,23 +5,32 @@ Usage:
   colab-cli subscription
   colab-cli specs
   colab-cli runtimes list
-  colab-cli runtimes create [--gpu ACCELERATOR] [--shape SHAPE] [--id ID]
+  colab-cli runtimes create [--gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE] [--id ID]
+                            [--fallback-delay SECONDS] [--max-consecutive-503 N]
   colab-cli runtimes get RUNTIME_NAME
   colab-cli runtimes delete RUNTIME_NAME
   colab-cli sessions create RUNTIME_NAME [--id SESSION_ID]
   colab-cli sessions list RUNTIME_NAME
   colab-cli sessions delete SESSION_NAME
-  colab-cli exec (--session SESSION | --runtime RUNTIME) (-c CODE | -f FILE)
+  colab-cli exec (--session SESSION | --runtime RUNTIME) (-c CODE | -f FILE) [--timeout SECONDS]
   colab-cli files upload RUNTIME_NAME LOCAL_FILE REMOTE_PATH
   colab-cli files download RUNTIME_NAME REMOTE_PATH LOCAL_FILE
+  colab-cli agent run [--cpu | --gpu ACCELERATOR | --tpu ACCELERATOR] [--shape SHAPE]
+                      [--min-vram-gb GB] [--validate-spec] [--teardown]
+                      [--timeout SECONDS] [--fallback-delay SECONDS] [--max-consecutive-503 N]
+                      (-c CODE | -f FILE)
+  colab-cli agent tools [--format openai|anthropic|raw]
   colab-cli proxy
 """
 
 import argparse
 import json
+import math
 import sys
+import time
 
 from .config import ColabConfig
+from .errors import AccountRestrictedError, is_account_restriction_error
 from .jupyter_proxy import JupyterProxy
 from .mcp_client import ColabMCPClient
 from .mcp_proxy import run_proxy
@@ -65,6 +74,45 @@ def _resolve_timeout(args) -> int:
     return val if isinstance(val, int) and not isinstance(val, bool) else ColabConfig.DEFAULT_HTTP_TIMEOUT
 
 
+def _non_negative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0") from e
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be an integer >= 0") from e
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be an integer >= 0")
+    return parsed
+
+
+def _resolve_fallback_delay(args) -> float:
+    val = getattr(args, "fallback_delay", 2.0)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        parsed = float(val)
+        if not math.isfinite(parsed) or parsed < 0:
+            raise ValueError("fallback_delay must be a finite number >= 0")
+        return parsed
+    return 2.0
+
+
+def _resolve_max_consecutive_503(args) -> int:
+    val = getattr(args, "max_consecutive_503", 2)
+    if isinstance(val, int) and not isinstance(val, bool):
+        if val < 0:
+            raise ValueError("max_consecutive_503 must be >= 0")
+        return val
+    return 2
+
+
 def cmd_subscription(args):
     """Retrieves subscription tier."""
     client = get_client()
@@ -97,9 +145,12 @@ def cmd_runtimes_get(args):
 def cmd_runtimes_create(args):
     """Creates a new runtime (supports comma-separated fallback accelerators)."""
     from .agent.runner import ColabAgentHarness
+    from .mcp_client import extract_tool_payload
 
     client = get_client()
     shape = f"SHAPE_{args.shape.upper()}" if args.shape else "SHAPE_STANDARD"
+    fallback_delay = _resolve_fallback_delay(args)
+    max_consecutive_503 = _resolve_max_consecutive_503(args)
 
     if args.gpu:
         accs = ColabAgentHarness._parse_accelerators(args.gpu, None, "T4")
@@ -110,6 +161,7 @@ def cmd_runtimes_create(args):
     else:
         targets = [("VARIANT_CPU", "NONE")]
 
+    consecutive_503 = 0
     for idx, (variant, accelerator) in enumerate(targets):
         spec = {
             "variant": variant,
@@ -122,9 +174,39 @@ def cmd_runtimes_create(args):
         )
         try:
             res = client.create_runtime(spec=spec, runtime_id=args.id)
+            if isinstance(res, dict) and (
+                res.get("error")
+                or (
+                    isinstance(res.get("result"), dict)
+                    and res["result"].get("isError")
+                )
+            ):
+                extract_tool_payload(res)
             _print_json(res, show_secrets=getattr(args, "show_secrets", False))
             return
         except RuntimeError as e:
+            if is_account_restriction_error(e):
+                print(
+                    "[colab-cli] WARNING: Account restriction detected; stopping immediately without fallback.",
+                    file=sys.stderr,
+                )
+                raise
+            if ColabAgentHarness._is_http_503_error(e):
+                consecutive_503 += 1
+                if max_consecutive_503 > 0 and consecutive_503 >= max_consecutive_503:
+                    reason = (
+                        f"Circuit breaker tripped after {consecutive_503} consecutive HTTP 503 errors "
+                        "during runtime provisioning. Stop and check https://colab.research.google.com "
+                        f"for account restrictions before retrying. Last error: {e}"
+                    )
+                    print(f"[colab-cli] WARNING: {reason}", file=sys.stderr)
+                    raise AccountRestrictedError(
+                        reason,
+                        http_status=503,
+                        body=getattr(e, "body", ""),
+                        reason="consecutive_503",
+                        circuit_open=True,
+                    ) from e
             if (
                 idx + 1 < len(targets)
                 and ColabAgentHarness._is_capacity_or_fallback_error(e)
@@ -134,6 +216,8 @@ def cmd_runtimes_create(args):
                     f"[colab-cli] {accelerator} unavailable, falling back to {next_acc}...",
                     file=sys.stderr,
                 )
+                if fallback_delay > 0:
+                    time.sleep(fallback_delay)
                 continue
             raise
 
@@ -282,6 +366,8 @@ def cmd_agent_run(args):
         default_accelerator=default_acc,
         validate_spec=getattr(args, "validate_spec", False),
         timeout=timeout,
+        fallback_delay_seconds=_resolve_fallback_delay(args),
+        max_consecutive_503=_resolve_max_consecutive_503(args),
     ) as harness:
         ensure_kwargs = {"accelerator": accelerator, "shape": shape}
         if min_vram_gb is not None:
@@ -357,6 +443,18 @@ def main():
     )
     rt_create.add_argument("--shape", choices=["standard", "highmem"], default="standard", help="Memory shape")
     rt_create.add_argument("--id", help="Optional custom runtime ID")
+    rt_create.add_argument(
+        "--fallback-delay",
+        type=_non_negative_float,
+        default=2.0,
+        help="Delay in seconds between accelerator fallback attempts (default: 2.0)",
+    )
+    rt_create.add_argument(
+        "--max-consecutive-503",
+        type=_non_negative_int,
+        default=2,
+        help="Trip circuit breaker after this many consecutive HTTP 503 responses (0 disables; default: 2)",
+    )
     rt_create.add_argument("--show-secrets", action="store_true", help="接続トークン等の機密値をマスクせず表示する")
     rt_create.set_defaults(func=cmd_runtimes_create)
 
@@ -452,6 +550,18 @@ def main():
         type=int,
         default=ColabConfig.DEFAULT_HTTP_TIMEOUT,
         help="HTTP timeout in seconds (default: 120)",
+    )
+    ag_run.add_argument(
+        "--fallback-delay",
+        type=_non_negative_float,
+        default=2.0,
+        help="Delay in seconds between accelerator fallback attempts (default: 2.0)",
+    )
+    ag_run.add_argument(
+        "--max-consecutive-503",
+        type=_non_negative_int,
+        default=2,
+        help="Trip circuit breaker after this many consecutive HTTP 503 responses (0 disables; default: 2)",
     )
     ag_run.set_defaults(func=cmd_agent_run)
 

@@ -36,12 +36,12 @@ Standard-library Python client, runtime proxy, stdio MCP bridge, and CLI for int
 
 - **`ColabMCPClient` (`colab_mcp/mcp_client.py`)**: JSON-RPC 2.0 client over Streamable HTTP (JSON and SSE). Uses `COLAB_MCP_ENDPOINT` if set, sends `x-goog-user-project` when configured, and retries once on HTTP 401 by refreshing ADC credentials (including on `list_tools()` error handling).
 - **`ColabRESTClient` (`colab_mcp/api.py`)**: REST client for `/v1beta` (`subscription`, `runtimespecs`, `runtimes`) and `/v1/operations` polling (`list_operations`, `get_operation`, `wait_operation`, `create_runtime(..., wait=True)`, `delete_runtime(..., wait=True)`).
-- **Shared HTTP Helper (`colab_mcp/_http.py`)**: Centralizes URL validation, `x-goog-user-project` injection, 1x HTTP 401 token refresh retry, and `HTTPStatusError` handling across `api.py`, `mcp_client.py`, and `mcp_proxy.py`.
+- **Shared HTTP Helper (`colab_mcp/_http.py`)**: Centralizes URL validation, `x-goog-user-project` injection, 1x HTTP 401 token refresh retry, `HTTPStatusError`, `AccountRestrictedError` detection (`outcome: 5` / `DENYLISTED`), and HTTP 503 / restriction `api_error_hint()` warnings across `api.py`, `mcp_client.py`, and `mcp_proxy.py`.
 - **`JupyterProxy` (`colab_mcp/jupyter_proxy.py`)**: Direct file transfer via `upload_file_path` / `download_file_to_path` (streaming I/O) and `upload_file` / `download_file`. Supports percent-encoded remote paths, automatic remote and local parent directory creation, atomic downloads (`tempfile` + `os.replace`), 30 MB chunked uploads, and HTTP `Range` downloads.
-- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: Runtime lifecycle helper supporting CPU (`NONE`), GPU (`T4`, `L4`, `G4`, `A100`, `H100`), and TPU (`V5E1`, `V6E1`). Supports ordered fallback accelerators (`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`), `validate_spec=True` eligibility skipping, unhealthy state filtering (`DELETING`, `FAILED`, etc.), `shape`-matched reuse, runtime ownership tracking (`_owns_runtime`), namespace-isolated and per-runtime-cached `nvidia-smi` hardware probing (`probe_hardware()`) with `min_vram_gb` guard, `allowed_local_dir` file transfer sandboxing, configurable `timeout` with `TimeoutError`/`URLError` retries, proxy token refresh, and long-output truncation.
+- **`ColabAgentHarness` & `ContextOptimizer` (`colab_mcp/agent/`)**: Runtime lifecycle helper supporting CPU (`NONE`), GPU (`T4`, `L4`, `G4`, `A100`, `H100`), and TPU (`V5E1`, `V6E1`). Supports ordered fallback accelerators (`accelerator="G4,A100,L4,T4"` / `accelerators=[...]`), `validate_spec=True` eligibility skipping, unhealthy state filtering (`DELETING`, `FAILED`, etc.), `shape`-matched reuse, runtime ownership tracking (`_owns_runtime`), namespace-isolated and per-runtime-cached `nvidia-smi` hardware probing (`probe_hardware()`) with `min_vram_gb` guard, `allowed_local_dir` file transfer sandboxing, fallback pacing (`fallback_delay_seconds=2.0`) and `outcome: 5` / `DENYLISTED` or consecutive HTTP 503 circuit breaker (`max_consecutive_503=2`, `AccountRestrictedError`), configurable `timeout` with idempotency-guarded retries, proxy token refresh, and long-output truncation.
 - **Tool Schemas & Dispatcher (`colab_mcp/agent/tools.py`)**: `to_openai_tools()`, `to_anthropic_tools()`, and `execute_agent_tool()`, exposing `fallback_accelerators`, `min_vram_gb`, and `shape` on `colab_run_code` / `colab_sync_and_run`.
-- **Stdio MCP Proxy (`colab_mcp/mcp_proxy.py`)**: Forwards JSON-RPC 2.0 over stdin/stdout to `COLAB_MCP_ENDPOINT` (default `https://colaboratory.googleapis.com/mcp`), skips token lookup for unauthenticated methods (`initialize`, `notifications/initialized`, `tools/list`, `ping`), forwards `Mcp-Session-Id`, retries once on HTTP 401, emits JSON-RPC `-32700` on invalid JSON input, and returns JSON-RPC `-32000` with `error.data.http_status` on upstream HTTP errors.
-- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`. Separates progress logs (`stderr`) from pure JSON output (`stdout`, pipeable to `jq`), redacts sensitive fields and `Bearer <token>` values by default (`--show-secrets` overrides), enforces mutually exclusive hardware flags, supports comma-separated fallback lists on `runtimes create` / `agent run`, and provides `--timeout` and `--min-vram-gb`.
+- **Stdio MCP Proxy (`colab_mcp/mcp_proxy.py`)**: Forwards JSON-RPC 2.0 over stdin/stdout to `COLAB_MCP_ENDPOINT` (default `https://colaboratory.googleapis.com/mcp`), skips token lookup for unauthenticated methods (`initialize`, `notifications/initialized`, `tools/list`, `ping`), forwards `Mcp-Session-Id`, retries once on HTTP 401, emits JSON-RPC `-32700` on invalid JSON input, and returns JSON-RPC `-32000` with `error.data.http_status` (plus `account_restricted: true` and `retryable: false` on restriction errors) on upstream HTTP errors.
+- **CLI (`colab_mcp/cli.py`)**: `colab-cli` / `python3 -m colab_mcp.cli`. Separates progress logs (`stderr`) from pure JSON output (`stdout`, pipeable to `jq`), redacts sensitive fields and `Bearer <token>` values by default (`--show-secrets` overrides), enforces mutually exclusive hardware flags, supports comma-separated fallback lists on `runtimes create` / `agent run`, and provides `--timeout`, `--min-vram-gb`, `--fallback-delay`, and `--max-consecutive-503`.
 
 ---
 
@@ -132,6 +132,31 @@ with ColabAgentHarness(
 
 > **Note on `min_vram_gb` thresholds**: `probe_hardware()` reports `nvidia-smi` **actual GiB**, which is slightly below marketing GB (T4 `~15.0 GiB`, L4 `~22.5 GiB`, A100-40GB `~39.6–40.0 GiB`, A100-80GB `~79.4–80.0 GiB`). Use e.g. `20`–`22` for L4 and `48`–`70` to reject 40GB A100.
 
+#### Account Restriction & HTTP 503 Circuit Breaker
+
+On Colab, `HTTP 503` does not always mean temporary GPU shortage—it can indicate an account restriction (`outcome: 5` / `DENYLISTED`). `ColabAgentHarness` paces accelerator fallbacks (`fallback_delay_seconds=2.0`) and opens a circuit breaker after consecutive opaque HTTP 503s (`max_consecutive_503=2`) or immediately on restriction indicators:
+
+```python
+from colab_mcp import AccountRestrictedError
+from colab_mcp.agent import ColabAgentHarness
+
+try:
+    with ColabAgentHarness(
+        auto_teardown=True,
+        fallback_delay_seconds=2.0,
+        max_consecutive_503=2,
+    ) as agent:
+        agent.ensure_runtime(accelerators=["G4", "A100", "L4", "T4"])
+        result = agent.execute("print('ok')")
+        if result.get("error", {}).get("account_restricted"):
+            raise RuntimeError(f"Stop and check Colab in browser: {result['error']}")
+except AccountRestrictedError as e:
+    # Stop immediately—do NOT retry in a loop.
+    # Check https://colab.research.google.com in a browser before resetting:
+    # agent.reset_circuit_breaker()
+    raise SystemExit(f"Account restricted or circuit open ({agent.circuit_open}): {e}")
+```
+
 #### File Sync & Execution
 
 ```python
@@ -213,7 +238,7 @@ colab-cli specs
 
 # Runtimes (connectionInfo.token is masked as ***REDACTED*** by default)
 colab-cli runtimes list
-colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem | jq .
+colab-cli runtimes create --gpu G4,A100,L4,T4 --shape highmem --fallback-delay 2.0 --max-consecutive-503 2 | jq .
 colab-cli runtimes get <RUNTIME_NAME>          # pass --show-secrets to print raw tokens
 colab-cli runtimes delete <RUNTIME_NAME>
 
@@ -229,7 +254,7 @@ colab-cli files download <RUNTIME_NAME> content/remote.bin ./outputs/downloaded.
 
 # Agent one-liner & schemas (mutually exclusive: --cpu / --gpu / --tpu)
 colab-cli agent run --cpu --validate-spec --teardown -c "print('CPU OK')"
-colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --teardown --timeout 120 -f train.py
+colab-cli agent run --gpu G4,A100,L4,T4 --shape highmem --min-vram-gb 48 --fallback-delay 2.0 --max-consecutive-503 2 --teardown --timeout 120 -f train.py
 colab-cli agent tools --format openai
 colab-cli agent tools --format anthropic
 
@@ -269,6 +294,7 @@ Example configuration (`examples/mcp_config.json`) using ADC auto-refresh with o
 - **File transfer sandboxing (`allowed_local_dir`)**: Restricts agent `upload_files` / `download_files` paths to a single directory tree via `os.path.realpath()` and `os.path.commonpath()`, blocking `../` traversal and escaping symlinks.
 - **Thread-safe config caching**: `ColabConfig` guards token caches and `.env` loading with a re-entrant lock (`threading.RLock`).
 - **Working-directory `.env` opt-out**: Set `COLAB_IGNORE_CWD_DOTENV=1` to skip loading `.env` / `.env.colab` from the current working directory.
+- **HTTP 503 / account-restriction circuit breaker**: Restriction indicators (`outcome: 5`, `DENYLISTED`, etc.) raise `AccountRestrictedError` (`retryable=False`), immediately halting fallbacks and retries and tripping a circuit breaker (defaults: `--max-consecutive-503 2`, `--fallback-delay 2.0`). When using the official `colab` CLI, follow [`skills/colab-operator/SKILL.md`](skills/colab-operator/SKILL.md): require `google-colab-cli >= 0.8.1`, set `COLAB_CLI_ASSIGN_RETRIES=0`, and pass `--logtostderr`.
 - **Static analysis**: Checked via `ruff`, `mypy`, `bandit -r colab_mcp`, and `pip-audit` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ---

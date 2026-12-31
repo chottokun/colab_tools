@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from ._http import request_with_auth_retry
 from .config import ColabConfig
+from .errors import AccountRestrictedError, is_account_restriction_text
 
 
 def parse_mcp_http_response(raw_body: str, content_type: str = "") -> Dict[str, Any]:
@@ -61,12 +62,17 @@ def parse_mcp_http_response(raw_body: str, content_type: str = "") -> Dict[str, 
     raise ValueError(f"Unable to parse MCP SSE response: {text[:200]}")
 
 
-def extract_tool_payload(raw_response: Dict[str, Any]) -> Dict[str, Any]:
+def extract_tool_payload(
+    raw_response: Dict[str, Any],
+    *,
+    check_is_error_restriction: bool = True,
+) -> Dict[str, Any]:
     """Extracts structured payload from a JSON-RPC MCP tools/call response.
 
     Handles:
-      1. JSON-RPC top-level `error`
-      2. MCP `result.isError == True`
+      1. JSON-RPC top-level `error` (always checked for account restriction signals)
+      2. MCP `result.isError == True` (restriction check opt-out via
+         `check_is_error_restriction=False` for `execute_code` user-code output)
       3. MCP `result.structuredContent` (official Colab MCP format)
       4. MCP `result.content[0].text` (JSON-encoded text block)
       5. Direct `result` dict (legacy/mock fallback)
@@ -78,7 +84,14 @@ def extract_tool_payload(raw_response: Dict[str, Any]) -> Dict[str, Any]:
         err = raw_response["error"]
         msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
         code = err.get("code", "UNKNOWN") if isinstance(err, dict) else "UNKNOWN"
-        raise RuntimeError(f"MCP JSON-RPC error [{code}]: {msg}")
+        error_text = f"MCP JSON-RPC error [{code}]: {msg}"
+        if is_account_restriction_text(msg):
+            raise AccountRestrictedError(
+                error_text,
+                body=msg,
+                reason="account_restricted",
+            )
+        raise RuntimeError(error_text)
 
     result = raw_response.get("result")
     if not isinstance(result, dict):
@@ -91,7 +104,15 @@ def extract_tool_payload(raw_response: Dict[str, Any]) -> Dict[str, Any]:
             first = content[0]
             if isinstance(first, dict):
                 err_text = first.get("text", str(first))
-        raise RuntimeError(f"MCP tool execution error: {err_text or result}")
+        detail = err_text or str(result)
+        error_text = f"MCP tool execution error: {err_text or result}"
+        if check_is_error_restriction and is_account_restriction_text(detail):
+            raise AccountRestrictedError(
+                error_text,
+                body=detail,
+                reason="account_restricted",
+            )
+        raise RuntimeError(error_text)
 
     structured = result.get("structuredContent")
     if isinstance(structured, dict):

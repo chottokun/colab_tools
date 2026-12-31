@@ -9,6 +9,7 @@ import datetime
 import http.client
 import inspect
 import json
+import math
 import os
 import sys
 import time
@@ -19,7 +20,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .._http import HTTPStatusError, classify_url_error_phase
 from ..config import ColabConfig
-from ..errors import FailurePhase, TransportError
+from ..errors import (
+    AccountRestrictedError,
+    FailurePhase,
+    TransportError,
+    is_account_restriction_error,
+)
 from ..jupyter_proxy import JupyterProxy
 from ..mcp_client import ColabMCPClient, extract_tool_payload
 from .context import ContextOptimizer
@@ -90,6 +96,8 @@ del __colab_hw_probe
         quota_project: Optional[str] = None,
         timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
         allowed_local_dir: Optional[str] = None,
+        fallback_delay_seconds: float = 2.0,
+        max_consecutive_503: int = 2,
     ):
         self.client = ColabMCPClient(
             access_token=access_token,
@@ -103,6 +111,13 @@ del __colab_hw_probe
         self.allowed_local_dir: Optional[str] = (
             os.path.realpath(allowed_local_dir) if allowed_local_dir else None
         )
+        delay = float(fallback_delay_seconds)
+        if isinstance(fallback_delay_seconds, bool) or not math.isfinite(delay) or delay < 0:
+            raise ValueError("fallback_delay_seconds must be a finite number >= 0")
+        if isinstance(max_consecutive_503, bool) or int(max_consecutive_503) < 0:
+            raise ValueError("max_consecutive_503 must be >= 0")
+        self.fallback_delay_seconds: float = delay
+        self.max_consecutive_503: int = int(max_consecutive_503)
 
         self.active_runtime: Optional[str] = None
         self.active_session: Optional[str] = None
@@ -111,6 +126,34 @@ del __colab_hw_probe
         self.last_hardware_probe: Optional[Dict[str, Any]] = None
         self._probed_runtime: Optional[str] = None
         self._owns_runtime: bool = False
+        self._consecutive_503: int = 0
+        self._circuit_open: bool = False
+        self._circuit_reason: Optional[str] = None
+
+    @property
+    def circuit_open(self) -> bool:
+        """サーキットブレーカーが開いている（制限疑いで割当遮断中）かを返す。"""
+        return self._circuit_open
+
+    @property
+    def circuit_reason(self) -> Optional[str]:
+        """サーキットブレーカーが開いた理由を返す（閉じていれば None）。"""
+        return self._circuit_reason
+
+    def _trip_circuit_breaker(self, reason: str) -> None:
+        """制限疑いまたは連続 503 検知時にサーキットブレーカーを開き警告を出力する。"""
+        self._circuit_open = True
+        self._circuit_reason = reason
+        sys.stderr.write(
+            f"[ColabAgentHarness] WARNING: Circuit breaker tripped: {reason}\n"
+        )
+        sys.stderr.flush()
+
+    def reset_circuit_breaker(self) -> None:
+        """サーキットブレーカー状態と連続 503 カウンタを明示的にリセットする。"""
+        self._circuit_open = False
+        self._circuit_reason = None
+        self._consecutive_503 = 0
 
     def __enter__(self):
         return self
@@ -162,11 +205,24 @@ del __colab_hw_probe
         return result or ["NONE"]
 
     @staticmethod
+    def _is_http_503_error(err: Exception) -> bool:
+        """例外が HTTP 503 応答を表しているか判定する。"""
+        if isinstance(err, HTTPStatusError) and err.code == 503:
+            return True
+        if isinstance(err, TransportError) and err.http_status == 503:
+            return True
+        if isinstance(err, urllib.error.HTTPError) and err.code == 503:
+            return True
+        return "http 503" in str(err).lower()
+
+    @staticmethod
     def _is_capacity_or_fallback_error(err: Exception) -> bool:
         """容量不足・割当不可など次候補アクセラレータへフォールバックすべきエラーか判定する。
 
-        TimeoutError はサーバー側で確保完了済みの可能性があるため対象外（二重確保防止）。
+        アカウント制限（outcome: 5 / DENYLISTED 等）や TimeoutError は対象外。
         """
+        if is_account_restriction_error(err):
+            return False
         msg = str(err).lower()
         markers = (
             "http 503",
@@ -400,6 +456,12 @@ del __colab_hw_probe
             )
 
         # 3. 候補順にフォールバックしながら create_runtime を試行
+        if self._circuit_open:
+            raise AccountRestrictedError(
+                f"Runtime provisioning blocked by circuit breaker: {self._circuit_reason}",
+                circuit_open=True,
+            )
+
         errors: List[str] = []
         for idx, (variant, normalized_acc) in enumerate(provision_targets):
             spec = {
@@ -409,8 +471,41 @@ del __colab_hw_probe
             }
             try:
                 res = self.client.create_runtime(spec=spec)
+                rt_data = extract_tool_payload(res)
             except RuntimeError as e:
                 errors.append(f"{normalized_acc}: {e}")
+                if is_account_restriction_error(e):
+                    self._trip_circuit_breaker(str(e))
+                    if isinstance(e, AccountRestrictedError):
+                        e.circuit_open = True
+                        raise
+                    raise AccountRestrictedError(
+                        str(e),
+                        http_status=getattr(e, "http_status", None),
+                        body=getattr(e, "body", ""),
+                        reason="account_restricted",
+                        circuit_open=True,
+                    ) from e
+                if self._is_http_503_error(e):
+                    self._consecutive_503 += 1
+                    if (
+                        self.max_consecutive_503 > 0
+                        and self._consecutive_503 >= self.max_consecutive_503
+                    ):
+                        reason = (
+                            f"Circuit breaker tripped after {self._consecutive_503} consecutive "
+                            "HTTP 503 errors during runtime provisioning. Stop and check "
+                            "https://colab.research.google.com for account restrictions before "
+                            f"retrying. Last error: {e}"
+                        )
+                        self._trip_circuit_breaker(reason)
+                        raise AccountRestrictedError(
+                            reason,
+                            http_status=503,
+                            body=getattr(e, "body", ""),
+                            reason="consecutive_503",
+                            circuit_open=True,
+                        ) from e
                 has_next = idx + 1 < len(provision_targets)
                 if has_next and self._is_capacity_or_fallback_error(e):
                     next_acc = provision_targets[idx + 1][1]
@@ -419,10 +514,11 @@ del __colab_hw_probe
                         f"falling back to {next_acc}...\n"
                     )
                     sys.stderr.flush()
+                    if self.fallback_delay_seconds > 0:
+                        time.sleep(self.fallback_delay_seconds)
                     continue
                 raise
 
-            rt_data = extract_tool_payload(res)
             if "runtime" in rt_data and isinstance(rt_data["runtime"], dict):
                 rt_data = rt_data["runtime"]
 
@@ -430,6 +526,7 @@ del __colab_hw_probe
             self.runtime_connection = rt_data.get("connectionInfo")
             if not self.active_runtime:
                 raise RuntimeError(f"Failed to obtain runtime name from response: {res}")
+            self._consecutive_503 = 0
             self.active_runtime_spec = spec
             self._owns_runtime = True
             self._reset_probe_cache()
@@ -462,6 +559,16 @@ del __colab_hw_probe
         cls, err: Exception
     ) -> Tuple[FailurePhase, bool, Optional[int], bool]:
         """例外を (phase, explicitly_unexecuted, http_status, is_transient) へ分類する。"""
+        if is_account_restriction_error(err):
+            raw_status = getattr(err, "http_status", None)
+            if not isinstance(raw_status, int) or isinstance(raw_status, bool):
+                raw_code = getattr(err, "code", None)
+                raw_status = (
+                    raw_code
+                    if isinstance(raw_code, int) and not isinstance(raw_code, bool)
+                    else None
+                )
+            return ("server_error", False, raw_status, False)
         if isinstance(err, HTTPStatusError):
             code = err.code
             if code == 401:
@@ -575,6 +682,8 @@ del __colab_hw_probe
     @classmethod
     def _is_transient_error(cls, err: Exception) -> bool:
         """一時的なサーバー障害・レート制限・タイムアウト等のリトライ対象エラーか判定する。"""
+        if is_account_restriction_error(err):
+            return False
         if isinstance(err, TransportError):
             if err.phase in ("not_sent", "maybe_sent", "response_partial"):
                 return True
@@ -638,15 +747,28 @@ del __colab_hw_probe
         try:
             session = self.ensure_session()
         except (RuntimeError, ValueError, TimeoutError, urllib.error.URLError) as e:
+            err_dict: Dict[str, Any] = {
+                "name": type(e).__name__,
+                "value": str(e),
+                "traceback": [],
+            }
+            if is_account_restriction_error(e):
+                if not self._circuit_open:
+                    self._trip_circuit_breaker(str(e))
+                err_dict["account_restricted"] = True
+                err_dict["circuit_open"] = self._circuit_open
+                retryable = False
+            else:
+                retryable = self._is_transient_error(e)
             return {
                 "status": "ERROR",
                 "execution_id": exec_id,
-                "error": {"name": type(e).__name__, "value": str(e), "traceback": []},
+                "error": err_dict,
                 "output": "",
                 "output_truncated": False,
                 "attempts": 0,
                 "failure_phase": "not_sent",
-                "retryable": self._is_transient_error(e),
+                "retryable": retryable,
                 "probe_result": None,
             }
 
@@ -660,6 +782,7 @@ del __colab_hw_probe
             err: Exception,
             phase: FailurePhase,
             retryable: bool,
+            account_restricted: bool = False,
         ) -> Dict[str, Any]:
             err_dict: Dict[str, Any] = {
                 "name": type(err).__name__,
@@ -672,6 +795,9 @@ del __colab_hw_probe
                 else:
                     partial_bytes = len(getattr(err, "partial", None) or b"")
                 err_dict["partial_bytes"] = partial_bytes
+            if account_restricted:
+                err_dict["account_restricted"] = True
+                err_dict["circuit_open"] = self._circuit_open
             return {
                 "status": status,
                 "execution_id": exec_id,
@@ -690,13 +816,6 @@ del __colab_hw_probe
                 raw_res = self.client.execute_code(
                     code=code, session=session, execution_id=exec_id
                 )
-                formatted = ContextOptimizer.format_execution_result(raw_res)
-                formatted["execution_id"] = formatted.get("execution_id") or exec_id
-                formatted["attempts"] = attempts
-                formatted["failure_phase"] = None
-                formatted["retryable"] = False
-                formatted["probe_result"] = probe_result
-                return formatted
             except (
                 RuntimeError,
                 TimeoutError,
@@ -706,10 +825,19 @@ del __colab_hw_probe
                 ConnectionResetError,
                 BrokenPipeError,
             ) as e:
+                if is_account_restriction_error(e):
+                    if not self._circuit_open:
+                        self._trip_circuit_breaker(str(e))
+                    return _error_result(
+                        "ERROR",
+                        e,
+                        "server_error",
+                        False,
+                        account_restricted=True,
+                    )
                 phase, explicitly_unexecuted, http_status, is_transient = (
                     self._classify_execute_error(e)
                 )
-
                 if phase == "not_sent":
                     if http_status == 401 and not self.client._explicit_token:
                         self.client._resolve_token(force_refresh=True)
@@ -749,6 +877,27 @@ del __colab_hw_probe
                     return _error_result("ERROR", e, "server_error", True)
 
                 return _error_result("UNKNOWN", e, phase, False)
+
+            try:
+                formatted = ContextOptimizer.format_execution_result(raw_res)
+            except AccountRestrictedError as e:
+                if not self._circuit_open:
+                    self._trip_circuit_breaker(str(e))
+                return _error_result(
+                    "ERROR",
+                    e,
+                    "server_error",
+                    False,
+                    account_restricted=True,
+                )
+            except RuntimeError as e:
+                return _error_result("ERROR", e, "server_error", False)
+            formatted["execution_id"] = formatted.get("execution_id") or exec_id
+            formatted["attempts"] = attempts
+            formatted["failure_phase"] = None
+            formatted["retryable"] = False
+            formatted["probe_result"] = probe_result
+            return formatted
 
     def _transfer_with_token_retry(self, transfer_fn) -> Any:
         """プロキシトークンの期限切れ（HTTP 401/403）時に 1 回だけトークン更新して再試行する。"""
@@ -860,6 +1009,8 @@ del __colab_hw_probe
                     break
                 except Exception as e:
                     last_err = e
+                    if is_account_restriction_error(e):
+                        break
                     if attempt < retries:
                         time.sleep(0.2)
             if last_err is not None:
@@ -893,6 +1044,8 @@ del __colab_hw_probe
                         break
                     except Exception as e:
                         last_err = e
+                        if is_account_restriction_error(e):
+                            break
                         if attempt < retries:
                             time.sleep(0.2)
                 if last_err is not None:

@@ -23,7 +23,7 @@ from colab_mcp.agent.tools import (
     to_openai_tools,
 )
 from colab_mcp.config import ColabConfig
-from colab_mcp.errors import TransportError
+from colab_mcp.errors import AccountRestrictedError, TransportError
 from colab_mcp.jupyter_proxy import JupyterProxy
 
 
@@ -603,10 +603,11 @@ class TestColabAgent(unittest.TestCase):
             with self.assertRaises(ValueError):
                 harness.sync_and_run("pass", download_files={"content/x": outside})
 
+    @patch("time.sleep", return_value=None)
     @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
     @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
     def test_harness_accelerator_fallback_on_503_and_no_fallback_on_403(
-        self, mock_create, mock_list
+        self, mock_create, mock_list, mock_sleep
     ):
         """HTTP 503 では次候補へフォールバックし、非容量エラー（HTTP 403）では即時失敗することを検証する。"""
         mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
@@ -622,6 +623,7 @@ class TestColabAgent(unittest.TestCase):
         self.assertEqual(mock_create.call_count, 2)
         self.assertEqual(mock_create.call_args_list[0].kwargs["spec"]["accelerator"], "G4")
         self.assertEqual(mock_create.call_args_list[1].kwargs["spec"]["accelerator"], "A100")
+        mock_sleep.assert_called_once_with(2.0)
 
         # HTTP 403 はフォールバック対象外
         mock_create.reset_mock()
@@ -1116,6 +1118,281 @@ class TestColabAgent(unittest.TestCase):
             self.assertEqual(res["attempts"], 1)
             self.assertFalse(res["retryable"])
             self.assertEqual(mock_exec.call_count, 1)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_ensure_runtime_aborts_and_opens_circuit_on_outcome_5(
+        self, mock_create, mock_list, mock_sleep
+    ):
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_create.side_effect = AccountRestrictedError(
+            'Colab MCP call failed [HTTP 503]: {"outcome": 5}',
+            http_status=503,
+            body='{"outcome": 5}',
+            reason="account_restricted",
+        )
+        harness = ColabAgentHarness(access_token="fake-token")
+        with self.assertRaises(AccountRestrictedError) as ctx:
+            harness.ensure_runtime(accelerator="G4,A100,L4,T4")
+        self.assertTrue(ctx.exception.circuit_open)
+        self.assertTrue(harness.circuit_open)
+        self.assertEqual(mock_create.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # Subsequent call is blocked immediately by the open circuit breaker
+        mock_create.reset_mock()
+        with self.assertRaises(AccountRestrictedError) as ctx2:
+            harness.ensure_runtime(accelerator="T4", reuse_existing=False)
+        self.assertTrue(ctx2.exception.circuit_open)
+        self.assertEqual(mock_create.call_count, 0)
+
+        # Explicit reset allows retrying again
+        harness.reset_circuit_breaker()
+        self.assertFalse(harness.circuit_open)
+        self.assertIsNone(harness.circuit_reason)
+        mock_create.side_effect = [
+            {"result": {"structuredContent": {"name": "runtimes/t4-ok"}}}
+        ]
+        rt = harness.ensure_runtime(accelerator="T4", reuse_existing=False)
+        self.assertEqual(rt, "runtimes/t4-ok")
+        self.assertEqual(mock_create.call_count, 1)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_ensure_runtime_trips_circuit_after_consecutive_503(
+        self, mock_create, mock_list, mock_sleep
+    ):
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_create.side_effect = RuntimeError(
+            "Colab MCP call failed [HTTP 503]: UNAVAILABLE"
+        )
+        harness = ColabAgentHarness(
+            access_token="fake-token",
+            fallback_delay_seconds=1.5,
+            max_consecutive_503=2,
+        )
+        with self.assertRaises(AccountRestrictedError) as ctx:
+            harness.ensure_runtime(accelerator="G4,A100,L4,T4")
+        self.assertTrue(ctx.exception.circuit_open)
+        self.assertTrue(harness.circuit_open)
+        self.assertEqual(mock_create.call_count, 2)
+        mock_sleep.assert_called_once_with(1.5)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_ensure_session_and_execute_do_not_retry_on_account_restriction(
+        self, mock_exec, mock_create_sess, mock_sleep
+    ):
+        # ensure_session must not retry on AccountRestrictedError
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+        mock_create_sess.side_effect = AccountRestrictedError(
+            'Colab MCP call failed [HTTP 503]: {"outcome": 5}',
+            http_status=503,
+            body='{"outcome": 5}',
+            reason="account_restricted",
+        )
+        res_sess = harness.execute("print('x')", idempotent=True)
+        self.assertEqual(res_sess["status"], "ERROR")
+        self.assertFalse(res_sess["retryable"])
+        self.assertTrue(res_sess["error"]["account_restricted"])
+        self.assertTrue(res_sess["error"]["circuit_open"])
+        self.assertEqual(mock_create_sess.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # execute(..., idempotent=True) must not retry on AccountRestrictedError
+        harness2 = ColabAgentHarness(access_token="fake-token")
+        harness2.active_runtime = "runtimes/rt-1"
+        mock_create_sess.reset_mock()
+        mock_create_sess.side_effect = None
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        mock_exec.side_effect = AccountRestrictedError(
+            "Colab MCP call failed [HTTP 503]: DENYLISTED",
+            http_status=503,
+            body="DENYLISTED",
+            reason="account_restricted",
+        )
+        res_exec = harness2.execute("print('x')", idempotent=True)
+        self.assertEqual(res_exec["status"], "ERROR")
+        self.assertEqual(res_exec["failure_phase"], "server_error")
+        self.assertFalse(res_exec["retryable"])
+        self.assertTrue(res_exec["error"]["account_restricted"])
+        self.assertTrue(res_exec["error"]["circuit_open"])
+        self.assertTrue(harness2.circuit_open)
+        self.assertEqual(mock_exec.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.delete_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.delete_runtime")
+    def test_teardown_does_not_retry_on_account_restriction(
+        self, mock_del_rt, mock_del_sess, mock_sleep
+    ):
+        err = AccountRestrictedError(
+            "Colab MCP call failed [HTTP 503]: DENYLISTED",
+            http_status=503,
+            body="DENYLISTED",
+            reason="account_restricted",
+        )
+        mock_del_sess.side_effect = err
+        mock_del_rt.side_effect = err
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_session = "runtimes/rt-1/sessions/s-1"
+        harness.active_runtime = "runtimes/rt-1"
+        harness._owns_runtime = True
+
+        result = harness.teardown(retries=2)
+        self.assertEqual(mock_del_sess.call_count, 1)
+        self.assertEqual(mock_del_rt.call_count, 1)
+        self.assertEqual(len(result["errors"]), 2)
+        mock_sleep.assert_not_called()
+
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_session")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.execute_code")
+    def test_execute_does_not_false_positive_on_user_code_output(
+        self, mock_exec, mock_create_sess
+    ):
+        mock_create_sess.return_value = {
+            "result": {"structuredContent": {"name": "runtimes/rt-1/sessions/s-1"}}
+        }
+        harness = ColabAgentHarness(access_token="fake-token")
+        harness.active_runtime = "runtimes/rt-1"
+
+        # 1) stderr containing "outcome: 5" / "policy violation" -> normal SUCCESS
+        mock_exec.return_value = {
+            "result": {
+                "structuredContent": {
+                    "stdout": "",
+                    "stderr": "debug log: outcome: 5 and policy violation",
+                }
+            }
+        }
+        res_ok = harness.execute("print('ok')")
+        self.assertEqual(res_ok["status"], "SUCCESS")
+        self.assertFalse(harness.circuit_open)
+
+        # 2) executionError containing "policy violation" -> normal ERROR without restriction
+        mock_exec.return_value = {
+            "result": {
+                "structuredContent": {
+                    "executionError": {
+                        "name": "ValueError",
+                        "value": "policy violation in user dataset",
+                        "traceback": [],
+                    }
+                }
+            }
+        }
+        res_pyerr = harness.execute("raise ValueError('policy violation')")
+        self.assertEqual(res_pyerr["status"], "ERROR")
+        self.assertNotIn("account_restricted", res_pyerr["error"])
+        self.assertFalse(harness.circuit_open)
+
+        # 3) MCP result.isError with user-code text -> plain ERROR, no circuit trip
+        mock_exec.return_value = {
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": "policy violation / outcome: 5"}],
+            }
+        }
+        res_is_err = harness.execute("print('x')")
+        self.assertEqual(res_is_err["status"], "ERROR")
+        self.assertFalse(res_is_err["retryable"])
+        self.assertNotIn("account_restricted", res_is_err["error"])
+        self.assertFalse(harness.circuit_open)
+
+        # 4) Top-level JSON-RPC error with DENYLISTED -> DOES trip circuit breaker
+        mock_exec.return_value = {
+            "error": {"code": -32000, "message": "Account DENYLISTED"}
+        }
+        res_rpc_err = harness.execute("print('x')")
+        self.assertEqual(res_rpc_err["status"], "ERROR")
+        self.assertFalse(res_rpc_err["retryable"])
+        self.assertTrue(res_rpc_err["error"]["account_restricted"])
+        self.assertTrue(res_rpc_err["error"]["circuit_open"])
+        self.assertTrue(harness.circuit_open)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_consecutive_503_resets_after_successful_provision(
+        self, mock_create, mock_list, _mock_sleep
+    ):
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        harness = ColabAgentHarness(
+            access_token="fake-token",
+            max_consecutive_503=2,
+            fallback_delay_seconds=0.1,
+        )
+        # First call: 1x 503 then success -> counter resets to 0
+        mock_create.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            {"result": {"structuredContent": {"name": "runtimes/a100-1"}}},
+        ]
+        rt1 = harness.ensure_runtime(accelerator="G4,A100", reuse_existing=False)
+        self.assertEqual(rt1, "runtimes/a100-1")
+        self.assertFalse(harness.circuit_open)
+
+        # Second call: another single 503 then success must NOT trip circuit breaker
+        mock_create.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            {"result": {"structuredContent": {"name": "runtimes/l4-1"}}},
+        ]
+        rt2 = harness.ensure_runtime(accelerator="G4,L4", reuse_existing=False)
+        self.assertEqual(rt2, "runtimes/l4-1")
+        self.assertFalse(harness.circuit_open)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.mcp_client.ColabMCPClient.list_runtimes")
+    @patch("colab_mcp.mcp_client.ColabMCPClient.create_runtime")
+    def test_harness_negative_validation_and_zero_disables_only_503_counter(
+        self, mock_create, mock_list, mock_sleep
+    ):
+        with self.assertRaises(ValueError):
+            ColabAgentHarness(access_token="fake-token", max_consecutive_503=-1)
+        with self.assertRaises(ValueError):
+            ColabAgentHarness(access_token="fake-token", fallback_delay_seconds=-0.5)
+        with self.assertRaises(ValueError):
+            ColabAgentHarness(access_token="fake-token", fallback_delay_seconds=float("nan"))
+
+        # max_consecutive_503=0 disables opaque 503 tripping
+        mock_list.return_value = {"result": {"structuredContent": {"runtimes": []}}}
+        mock_create.side_effect = [
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
+            {"result": {"structuredContent": {"name": "runtimes/t4-ok"}}},
+        ]
+        harness = ColabAgentHarness(
+            access_token="fake-token",
+            max_consecutive_503=0,
+            fallback_delay_seconds=0.1,
+        )
+        rt = harness.ensure_runtime(accelerator="G4,A100,L4,T4")
+        self.assertEqual(rt, "runtimes/t4-ok")
+        self.assertEqual(mock_create.call_count, 4)
+        self.assertFalse(harness.circuit_open)
+
+        # Explicit AccountRestrictedError STILL aborts immediately when max_consecutive_503=0
+        mock_create.reset_mock()
+        mock_sleep.reset_mock()
+        mock_create.side_effect = AccountRestrictedError(
+            "Colab MCP call failed [HTTP 503]: DENYLISTED",
+            http_status=503,
+            body="DENYLISTED",
+            reason="account_restricted",
+        )
+        with self.assertRaises(AccountRestrictedError) as ctx:
+            harness.ensure_runtime(accelerator="G4,A100,L4", reuse_existing=False)
+        self.assertTrue(ctx.exception.circuit_open)
+        self.assertTrue(harness.circuit_open)
+        self.assertEqual(mock_create.call_count, 1)
+        mock_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

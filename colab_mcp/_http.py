@@ -8,7 +8,12 @@ import urllib.request
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .config import ColabConfig
-from .errors import FailurePhase, TransportError
+from .errors import (
+    AccountRestrictedError,
+    FailurePhase,
+    TransportError,
+    is_account_restriction_text,
+)
 
 
 class HTTPStatusError(TransportError):
@@ -98,13 +103,20 @@ def request_with_auth_retry(
                     continue
             body = e.read().decode("utf-8", errors="replace")
             hint = (
-                ColabConfig.api_error_hint(body, quota_project)
+                ColabConfig.api_error_hint(body, quota_project, http_status=e.code)
                 if include_hint
                 else ""
             )
             message = f"{error_prefix} [HTTP {e.code}]: {body}" + (
                 f"\n{hint}" if hint else ""
             )
+            if is_account_restriction_text(body):
+                raise AccountRestrictedError(
+                    message,
+                    http_status=e.code,
+                    body=body,
+                    reason="account_restricted",
+                ) from e
             raise HTTPStatusError(e.code, body, message) from e
         except (
             http.client.IncompleteRead,

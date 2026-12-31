@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional, Set, Tuple
 
+from .errors import is_account_restriction_text
+
 
 class ColabConfig:
     """Configuration loader and token resolver for Google Colab API and MCP."""
@@ -402,8 +404,20 @@ class ColabConfig:
         return True, f"Token configured (source: {source}, quota_project: not set)."
 
     @classmethod
-    def api_error_hint(cls, body: str, quota_project: Optional[str] = None) -> str:
+    def api_error_hint(
+        cls,
+        body: str,
+        quota_project: Optional[str] = None,
+        http_status: Optional[int] = None,
+    ) -> str:
         """既知の API エラーメッセージに対する対処ヒントを返す（該当なしは空文字）。"""
+        if is_account_restriction_text(body):
+            return (
+                "WARNING: Possible Colab account restriction (e.g. outcome: 5 / DENYLISTED). "
+                "Stop immediately—do NOT retry or loop across accelerators. "
+                "Check your account status in a browser at https://colab.research.google.com "
+                "and submit an appeal if blocked."
+            )
         if "requires a quota project" in body:
             return (
                 "Hint: set COLAB_QUOTA_PROJECT (or quota_project_id in the ADC JSON) "
@@ -415,5 +429,12 @@ class ColabConfig:
                 "Hint: enable the Colab API in the quota project: "
                 "https://console.developers.google.com/apis/api/colaboratory.googleapis.com/overview"
                 f"?project={project} (then wait a few minutes for propagation)."
+            )
+        if http_status == 503:
+            return (
+                "Hint: HTTP 503 on Colab can indicate an account restriction "
+                "(outcome: 5 / DENYLISTED) as well as GPU capacity shortage. "
+                "Avoid rapid retries or loops; if 503 persists, check "
+                "https://colab.research.google.com in a browser."
             )
         return ""
