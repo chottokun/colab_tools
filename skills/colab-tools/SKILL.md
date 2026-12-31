@@ -144,17 +144,23 @@ Register the zero-dependency stdio bridge in Claude Desktop, Claude Code, Cursor
 - **`harness.execute(code)`**:
   ```json
   {
-    "status": "SUCCESS | ERROR",
+    "status": "SUCCESS | ERROR | UNKNOWN",
     "execution_id": "<uuid>",
     "output": "<combined truncated stdout/stderr/result>",
     "output_truncated": false,
     "stdout": "<optional truncated stdout>",
     "stderr": "<optional truncated stderr>",
     "result": "<optional expression result>",
+    "attempts": 1,
+    "failure_phase": "not_sent | maybe_sent | response_partial | server_error | null",
+    "retryable": false,
+    "probe_result": null,
     "error": {
       "name": "<ExceptionName>",
       "value": "<message>",
-      "traceback": ["..."]
+      "traceback": ["..."],
+      "account_restricted": false,
+      "circuit_open": false
     }
   }
   ```
@@ -175,18 +181,22 @@ Register the zero-dependency stdio bridge in Claude Desktop, Claude Code, Cursor
 1. **Prevent billing leaks**:
    - Always use `with ColabAgentHarness(auto_teardown=True):` or run `colab-cli runtimes delete <name>` when done.
    - `ensure_runtime()` preserves ownership (`_owns_runtime`) across repeated calls on the same spec and skips unhealthy states (`DELETING`, `FAILED`, `ERROR`, `TERMINATED`, `STOPPING`, `STOPPED`, `STATE_UNSPECIFIED`).
-2. **120-second chunked execution**:
+2. **120-second chunked execution & idempotency guard**:
    - Split long training/ETL workloads into checkpointed chunks under 120s.
-   - `ColabAgentHarness.execute()` automatically retries transient errors, `TimeoutError`, and `URLError` using the same `execution_id` to resume safely.
-3. **GPU fallback & VRAM guard (`nvidia-smi` actual GiB)**:
-   - Use comma-separated fallback lists (`--gpu G4,A100,L4,T4`) or `accelerators=[...]`. Fallback triggers only on capacity/availability errors (e.g. `HTTP 503`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `FAILED_PRECONDITION`), never on `TimeoutError` (avoids double allocation).
+   - With the default `idempotent=False`, `ColabAgentHarness.execute()` does **not** resend ambiguous failures (`maybe_sent`, `response_partial`, or opaque `server_error`); it returns `status="UNKNOWN"` or `"ERROR"` with `failure_phase`, `retryable`, `attempts`, and `probe_result`. Automatic retries occur only when `phase == "not_sent"`, `idempotent=True`, or a caller-supplied `probe` returns `False`.
+3. **Anti-abuse & HTTP 503 circuit breaker**:
+   - `HTTP 503` on Colab can indicate an account restriction (`outcome: 5` / `DENYLISTED`) rather than GPU capacity shortage.
+   - On restriction indicators, `colab_tools` raises `AccountRestrictedError` (a `TransportError` subclass) with `retryable=False` (and `account_restricted=True` / `circuit_open=True` in `execute()` and MCP proxy `error.data`). Do **not** retry, do **not** loop across accelerators, and instruct the user to check `https://colab.research.google.com` in a browser.
+   - `ColabAgentHarness` and `colab-cli runtimes create` enforce a delay between fallback attempts (`fallback_delay_seconds=2.0` / `--fallback-delay`) and trip a circuit breaker after consecutive opaque HTTP 503s (`max_consecutive_503=2` / `--max-consecutive-503`). Never wrap provisioning in tight retry loops.
+4. **GPU fallback & VRAM guard (`nvidia-smi` actual GiB)**:
+   - Use comma-separated fallback lists (`--gpu G4,A100,L4,T4`) or `accelerators=[...]`. Fallback triggers only on non-restriction capacity/availability errors (never on `AccountRestrictedError` or `TimeoutError`, avoiding restriction loops and double allocation).
    - `min_vram_gb` compares against `nvidia-smi` **actual GiB**, which is slightly lower than marketing GB:
      - **T4** (16 GB nominal): `~15.0 GiB` (use threshold `14`–`15`)
      - **L4** (24 GB nominal): `~22.5 GiB` (use threshold `20`–`22`, NOT `24`)
      - **A100-40GB**: `~39.6–40.0 GiB`
      - **A100-80GB**: `~79.4–80.0 GiB` (use threshold `48`–`70` to reject 40GB A100)
    - `probe_hardware()` runs inside a self-deleting function so it does not pollute the kernel's global namespace, and caches results per runtime.
-4. **Sandbox file transfers for LLM agents**:
+5. **Sandbox file transfers for LLM agents**:
    - Always configure `allowed_local_dir` when exposing `colab_sync_and_run` to an LLM agent so prompt injection cannot read credentials or overwrite arbitrary host files.
-5. **No secret leakage**:
+6. **No secret leakage**:
    - Leave `--show-secrets` off in logs/CI. `ColabConfig.redact_secrets()` masks both JSON secret fields and `Bearer <token>` strings.

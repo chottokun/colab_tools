@@ -212,8 +212,11 @@ class TestColabCLI(unittest.TestCase):
             cli.main()
             self.assertEqual(mock_harness_cls.call_args.kwargs["timeout"], 45)
 
+    @patch("time.sleep", return_value=None)
     @patch("colab_mcp.cli.get_client")
-    def test_runtimes_create_fallback_on_503_stderr_and_json_stdout(self, mock_get_client):
+    def test_runtimes_create_fallback_on_503_stderr_and_json_stdout(
+        self, mock_get_client, mock_sleep
+    ):
         mock_client = MagicMock()
         mock_client.create_runtime.side_effect = [
             RuntimeError("Colab MCP call failed [HTTP 503]: UNAVAILABLE"),
@@ -244,6 +247,54 @@ class TestColabCLI(unittest.TestCase):
             json.loads(out.getvalue())["result"]["structuredContent"]["name"],
             "runtimes/a100-1",
         )
+        mock_sleep.assert_called_once_with(2.0)
+
+    @patch("time.sleep", return_value=None)
+    @patch("colab_mcp.cli.get_client")
+    def test_runtimes_create_stops_immediately_on_outcome_5_and_consecutive_503(
+        self, mock_get_client, mock_sleep
+    ):
+        from colab_mcp.errors import AccountRestrictedError
+
+        # outcome: 5 / DENYLISTED aborts on first attempt with no fallback or sleep
+        mock_client = MagicMock()
+        mock_client.create_runtime.side_effect = AccountRestrictedError(
+            'Colab MCP call failed [HTTP 503]: {"outcome": 5}',
+            http_status=503,
+            body='{"outcome": 5}',
+            reason="account_restricted",
+        )
+        mock_get_client.return_value = mock_client
+
+        args = MagicMock(
+            gpu="G4,A100,L4,T4",
+            tpu=None,
+            shape="highmem",
+            id=None,
+            show_secrets=False,
+        )
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            with self.assertRaises(AccountRestrictedError):
+                cli.cmd_runtimes_create(args)
+        self.assertEqual(mock_client.create_runtime.call_count, 1)
+        mock_sleep.assert_not_called()
+        self.assertIn("Account restriction detected", err.getvalue())
+
+        # Consecutive opaque 503s trip circuit breaker at max_consecutive_503=2
+        mock_client.reset_mock()
+        mock_sleep.reset_mock()
+        mock_client.create_runtime.side_effect = RuntimeError(
+            "Colab MCP call failed [HTTP 503]: UNAVAILABLE"
+        )
+        err2 = io.StringIO()
+        with patch("sys.stderr", err2):
+            with self.assertRaises(AccountRestrictedError) as ctx:
+                cli.cmd_runtimes_create(args)
+        self.assertTrue(ctx.exception.circuit_open)
+        self.assertEqual(mock_client.create_runtime.call_count, 2)
+        mock_sleep.assert_called_once_with(2.0)
+        self.assertIn("Circuit breaker tripped", err2.getvalue())
 
     def test_agent_run_passes_fallback_list_and_min_vram_gb(self):
         with (

@@ -10,7 +10,7 @@ Provides:
 from .agent.runner import ColabAgentHarness
 from .api import ColabRESTClient
 from .config import ColabConfig
-from .errors import ChecksumMismatchError, TransportError
+from .errors import AccountRestrictedError, ChecksumMismatchError, TransportError
 from .jupyter_proxy import JupyterProxy, TransferReceipt
 from .mcp_client import ColabMCPClient
 
@@ -22,6 +22,7 @@ __all__ = [
     "JupyterProxy",
     "TransferReceipt",
     "TransportError",
+    "AccountRestrictedError",
     "ChecksumMismatchError",
     "ColabAgentHarness",
 ]

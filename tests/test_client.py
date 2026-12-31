@@ -8,8 +8,10 @@ import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
 
+from colab_mcp._http import request_with_auth_retry
 from colab_mcp.api import ColabRESTClient
 from colab_mcp.config import ColabConfig
+from colab_mcp.errors import AccountRestrictedError
 from colab_mcp.jupyter_proxy import JupyterProxy
 from colab_mcp.mcp_client import (
     ColabMCPClient,
@@ -661,6 +663,54 @@ class TestColabClients(unittest.TestCase):
         self.assertEqual(len(results), 8)
         self.assertTrue(all(tok == "thread-safe-adc-tok" for tok, _ in results))
         self.assertEqual(mock_adc.call_count, 1)
+
+    def test_config_api_error_hint_restriction_and_503(self):
+        hint_outcome = ColabConfig.api_error_hint('{"outcome": 5}', http_status=503)
+        self.assertIn("WARNING:", hint_outcome)
+        self.assertIn("colab.research.google.com", hint_outcome)
+        hint_deny = ColabConfig.api_error_hint("DENYLISTED")
+        self.assertIn("outcome: 5", hint_deny)
+        hint_503 = ColabConfig.api_error_hint("UNAVAILABLE", http_status=503)
+        self.assertIn("HTTP 503", hint_503)
+        self.assertIn("colab.research.google.com", hint_503)
+        self.assertEqual(ColabConfig.api_error_hint("some other error"), "")
+
+    @patch("urllib.request.urlopen")
+    def test_request_with_auth_retry_raises_account_restricted_error(self, mock_urlopen):
+        for body in (b'{"outcome": 5}', b"DENYLISTED"):
+            mock_urlopen.reset_mock()
+            mock_urlopen.side_effect = urllib.error.HTTPError(
+                "https://colaboratory.googleapis.com/mcp",
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(body),
+            )
+            with self.assertRaises(AccountRestrictedError) as ctx:
+                request_with_auth_retry(
+                    "https://colaboratory.googleapis.com/mcp",
+                    method="POST",
+                    token="tok",
+                )
+            self.assertEqual(ctx.exception.http_status, 503)
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertEqual(ctx.exception.phase, "server_error")
+            self.assertEqual(mock_urlopen.call_count, 1)
+
+    def test_extract_tool_payload_raises_account_restricted_error(self):
+        with self.assertRaises(AccountRestrictedError):
+            extract_tool_payload(
+                {"error": {"code": -32000, "message": "HTTP 503 outcome: 5"}}
+            )
+        with self.assertRaises(AccountRestrictedError):
+            extract_tool_payload(
+                {
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": "Account DENYLISTED"}],
+                    }
+                }
+            )
 
 
 if __name__ == "__main__":

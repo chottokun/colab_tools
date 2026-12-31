@@ -10,6 +10,7 @@ from typing import Dict, Optional
 
 from ._http import HTTPStatusError, request_with_auth_retry
 from .config import ColabConfig
+from .errors import AccountRestrictedError
 from .mcp_client import parse_mcp_http_response
 
 # 認証不要で呼び出せる公開 MCP メソッド（無駄なトークン取得・更新を回避する）
@@ -107,6 +108,24 @@ def forward_request(
         raw_body = raw_bytes.decode("utf-8")
         ctype = resp_headers.get("Content-Type", "") if resp_headers else ""
         return parse_mcp_http_response(raw_body, ctype)
+    except AccountRestrictedError as e:
+        if is_notification:
+            log(f"Notification account restriction error (HTTP {e.http_status}): {e}")
+            return None
+        log(f"WARNING: Account restriction detected (HTTP {e.http_status}). Stop retrying.")
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": f"Colab endpoint account restriction error: {e}",
+                "data": {
+                    "http_status": e.http_status,
+                    "account_restricted": True,
+                    "retryable": False,
+                },
+            },
+        }
     except HTTPStatusError as e:
         if is_notification:
             log(f"Notification HTTP error {e.code}")

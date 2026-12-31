@@ -213,6 +213,30 @@ class TestMCPProxy(unittest.TestCase):
         sent_req = mock_urlopen.call_args[0][0]
         self.assertEqual(sent_req.full_url, "https://override.example.com/mcp")
 
+    @patch("urllib.request.urlopen")
+    def test_http_503_outcome_5_sets_account_restricted_metadata(self, mock_urlopen):
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://colaboratory.googleapis.com/mcp",
+            503,
+            "Service Unavailable",
+            {},
+            io.BytesIO(b'{"outcome": 5, "message": "DENYLISTED"}'),
+        )
+        res = forward_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "create_runtime"},
+            },
+            token="valid-tok",
+        )
+        self.assertEqual(res["error"]["code"], -32000)
+        self.assertEqual(res["error"]["data"]["http_status"], 503)
+        self.assertTrue(res["error"]["data"]["account_restricted"])
+        self.assertFalse(res["error"]["data"]["retryable"])
+        self.assertEqual(mock_urlopen.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

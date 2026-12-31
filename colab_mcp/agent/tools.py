@@ -24,7 +24,9 @@ def get_agent_tool_definitions() -> List[Dict[str, Any]]:
             "name": "colab_run_code",
             "description": (
                 "Executes Python code on Google Colab (CPU/GPU/TPU) and returns stdout, "
-                "stderr, expression result, or error. Kernel state is maintained across calls."
+                "stderr, expression result, or error. Kernel state is maintained across calls. "
+                "If AccountRestrictedError, HTTP 503 with outcome: 5/DENYLISTED, or a circuit-breaker "
+                "error occurs, stop immediately and do not retry or loop across accelerators."
             ),
             "parameters": {
                 "type": "object",
@@ -68,7 +70,9 @@ def get_agent_tool_definitions() -> List[Dict[str, Any]]:
             "name": "colab_sync_and_run",
             "description": (
                 "Uploads local files/datasets directly to Colab (bypassing LLM tokens), "
-                "runs a Python script on GPU/TPU, and downloads output models/artifacts back to local disk."
+                "runs a Python script on GPU/TPU, and downloads output models/artifacts back to local disk. "
+                "If AccountRestrictedError, HTTP 503 with outcome: 5/DENYLISTED, or a circuit-breaker "
+                "error occurs, stop immediately and do not retry or loop across accelerators."
             ),
             "parameters": {
                 "type": "object",
