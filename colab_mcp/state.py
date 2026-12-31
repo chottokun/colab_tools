@@ -28,6 +28,12 @@ def _utc_now_iso(epoch: float) -> str:
     )
 
 
+def _utc_compact_ts(epoch: float) -> str:
+    return datetime.datetime.fromtimestamp(
+        epoch, tz=datetime.timezone.utc
+    ).strftime("%Y%m%dT%H%M%SZ")
+
+
 def _parse_iso_epoch(value: Optional[str]) -> Optional[float]:
     if not value or not isinstance(value, str):
         return None
@@ -174,6 +180,20 @@ class CircuitBreakerStore:
         self._lock_path: str = f"{self.path}.lock"
         self._clock: Callable[[], float] = clock
 
+    def _quarantine_corrupt_unlocked(self) -> Optional[str]:
+        """Move a corrupt state file to ``<path>.corrupt.<UTC_TS>`` for forensics."""
+        base_dst = f"{self.path}.corrupt.{_utc_compact_ts(self._clock())}"
+        dst = base_dst
+        suffix = 1
+        while os.path.exists(dst):
+            dst = f"{base_dst}.{suffix}"
+            suffix += 1
+        try:
+            os.replace(self.path, dst)
+            return dst
+        except OSError:
+            return None
+
     def _load_unlocked(self) -> Tuple[CircuitBreakerState, bool]:
         """Load state and return ``(state, expired_now)`` without acquiring lock."""
         if not os.path.isfile(self.path):
@@ -181,15 +201,25 @@ class CircuitBreakerStore:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError, TypeError) as exc:
+        except OSError as exc:
             sys.stderr.write(
                 f"[CircuitBreakerStore] WARNING: Failed to load state file {self.path}: {exc}\n"
             )
             sys.stderr.flush()
             return CircuitBreakerState(), False
-        if not isinstance(data, dict):
+        except (ValueError, TypeError) as exc:
+            quarantined = self._quarantine_corrupt_unlocked()
+            suffix = f" (quarantined to {quarantined})" if quarantined else ""
             sys.stderr.write(
-                f"[CircuitBreakerStore] WARNING: Invalid state payload in {self.path}; treating as closed.\n"
+                f"[CircuitBreakerStore] WARNING: Failed to load state file {self.path}: {exc}{suffix}\n"
+            )
+            sys.stderr.flush()
+            return CircuitBreakerState(), False
+        if not isinstance(data, dict):
+            quarantined = self._quarantine_corrupt_unlocked()
+            suffix = f" (quarantined to {quarantined})" if quarantined else ""
+            sys.stderr.write(
+                f"[CircuitBreakerStore] WARNING: Invalid state payload in {self.path}{suffix}; treating as closed.\n"
             )
             sys.stderr.flush()
             return CircuitBreakerState(), False

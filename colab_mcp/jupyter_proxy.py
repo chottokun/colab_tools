@@ -18,10 +18,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
+from ._http import classify_url_error_phase
 from .config import ColabConfig
-from .errors import ChecksumMismatchError, TransportError
+from .errors import ChecksumMismatchError, TransportError, is_account_restriction_error
 
 
 @dataclass(frozen=True)
@@ -143,10 +144,16 @@ class JupyterProxy:
         except urllib.error.HTTPError as e:
             err = e.read().decode("utf-8", errors="replace")
             if chunk_num is not None:
-                raise RuntimeError(
-                    f"Chunked upload failed at chunk {chunk_num} [HTTP {e.code}]: {err}"
+                raise TransportError(
+                    f"Chunked upload failed at chunk {chunk_num} [HTTP {e.code}]: {err}",
+                    phase="server_error",
+                    http_status=e.code,
                 ) from e
-            raise RuntimeError(f"File upload failed [HTTP {e.code}]: {err}") from e
+            raise TransportError(
+                f"File upload failed [HTTP {e.code}]: {err}",
+                phase="server_error",
+                http_status=e.code,
+            ) from e
         except (
             http.client.IncompleteRead,
             http.client.RemoteDisconnected,
@@ -158,6 +165,16 @@ class JupyterProxy:
                 f"Incomplete response during {target} ({partial} partial bytes): {e}",
                 phase="response_partial",
                 partial_bytes=partial,
+            ) from e
+        except (TimeoutError, BrokenPipeError) as e:
+            raise TransportError(
+                f"Upload interrupted: {e}",
+                phase="maybe_sent",
+            ) from e
+        except urllib.error.URLError as e:
+            raise TransportError(
+                f"Upload transport error: {e}",
+                phase=classify_url_error_phase(e),
             ) from e
 
     @classmethod
@@ -293,6 +310,207 @@ class JupyterProxy:
             byte_range=None,
             content_length=total_bytes,
         )
+
+    @staticmethod
+    def _is_fallback_eligible_upload_error(err: Exception) -> bool:
+        """Determine whether an upload failure may safely use a fallback transport.
+
+        Strictly forbids fallback on ``response_partial``, ``maybe_sent``,
+        authentication/authorization errors (401/403), and account restrictions.
+        """
+        if is_account_restriction_error(err):
+            return False
+        if isinstance(err, TransportError):
+            if err.phase in ("response_partial", "maybe_sent"):
+                return False
+            if err.phase == "not_sent":
+                return True
+            if err.phase == "server_error":
+                if err.http_status in (401, 403):
+                    return False
+                if err.http_status is None:
+                    return True
+                return err.http_status in (
+                    400,
+                    404,
+                    405,
+                    413,
+                    415,
+                    500,
+                    502,
+                    503,
+                    504,
+                )
+            return False
+        msg = str(err).lower()
+        if "http 401" in msg or "http 403" in msg:
+            return False
+        markers = (
+            "http 400",
+            "http 404",
+            "http 405",
+            "http 413",
+            "http 415",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "payload too large",
+            "request entity too large",
+        )
+        return any(m in msg for m in markers)
+
+    @classmethod
+    def stat_remote_file_via_http(
+        cls,
+        runtime_url: str,
+        proxy_token: str,
+        remote_path: str,
+        *,
+        chunk_size: int = 1024 * 1024,
+        timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
+    ) -> Dict[str, Any]:
+        """Compute remote file existence, byte size, and MD5 by streaming over HTTP."""
+        req = cls._build_download_request(runtime_url, proxy_token, remote_path)
+        hasher = hashlib.md5(usedforsecurity=False)
+        total_bytes = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+                while True:
+                    buf = resp.read(chunk_size)
+                    if not buf:
+                        break
+                    hasher.update(buf)
+                    total_bytes += len(buf)
+            return {
+                "exists": True,
+                "bytes": total_bytes,
+                "md5": hasher.hexdigest(),
+            }
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {"exists": False, "bytes": 0, "md5": None}
+            err = e.read().decode("utf-8", errors="replace")
+            raise TransportError(
+                f"Remote file stat failed [HTTP {e.code}]: {err}",
+                phase="server_error",
+                http_status=e.code,
+            ) from e
+        except (
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+            ConnectionResetError,
+        ) as e:
+            partial = len(getattr(e, "partial", None) or b"")
+            raise TransportError(
+                f"Incomplete response during remote file stat for '{remote_path}' "
+                f"({partial} partial bytes): {e}",
+                phase="response_partial",
+                partial_bytes=partial,
+                received_bytes=total_bytes,
+            ) from e
+
+    @classmethod
+    def verify_upload_landing(
+        cls,
+        receipt: TransferReceipt,
+        *,
+        remote_stat_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+        runtime_url: Optional[str] = None,
+        proxy_token: Optional[str] = None,
+        timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
+    ) -> TransferReceipt:
+        """Verify remote existence, byte size, and MD5 against a pre-upload receipt."""
+        if remote_stat_fn is not None:
+            stat = remote_stat_fn(receipt.remote_path)
+        else:
+            if not runtime_url or not proxy_token:
+                raise ValueError(
+                    "Either remote_stat_fn or both runtime_url and proxy_token are required."
+                )
+            stat = cls.stat_remote_file_via_http(
+                runtime_url, proxy_token, receipt.remote_path, timeout=timeout
+            )
+
+        if not stat.get("exists"):
+            raise TransportError(
+                f"Uploaded file missing on remote runtime: '{receipt.remote_path}'",
+                phase="response_partial",
+                received_bytes=0,
+                expected_bytes=receipt.bytes,
+            )
+        remote_bytes = int(stat.get("bytes", 0))
+        if remote_bytes != receipt.bytes:
+            raise TransportError(
+                f"Uploaded byte count mismatch for '{receipt.remote_path}': "
+                f"remote has {remote_bytes} bytes, expected {receipt.bytes} bytes",
+                phase="response_partial",
+                partial_bytes=remote_bytes,
+                received_bytes=remote_bytes,
+                expected_bytes=receipt.bytes,
+            )
+        expected = receipt.md5.lower()
+        remote_md5 = str(stat.get("md5") or "").lower()
+        if not remote_md5 or remote_md5 != expected:
+            raise ChecksumMismatchError(
+                f"Uploaded MD5 checksum mismatch for '{receipt.remote_path}': "
+                f"expected {expected}, got {remote_md5 or '<missing>'}",
+                expected_md5=expected,
+                actual_md5=remote_md5,
+                bytes_received=remote_bytes,
+            )
+        return TransferReceipt(
+            remote_path=receipt.remote_path,
+            local_path=receipt.local_path,
+            bytes=receipt.bytes,
+            md5=expected,
+            expected_md5=expected,
+            md5_verified=True,
+            byte_range=receipt.byte_range,
+            content_length=receipt.content_length,
+        )
+
+    @classmethod
+    def upload_file_path_verified(
+        cls,
+        runtime_url: str,
+        proxy_token: str,
+        local_path: str,
+        remote_path: str,
+        *,
+        create_parents: bool = True,
+        chunk_size: int = DEFAULT_CHUNK_SIZE_BYTES,
+        timeout: int = ColabConfig.DEFAULT_HTTP_TIMEOUT,
+        verify_landing: bool = True,
+        remote_stat_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+        fallback_uploader: Optional[Callable[[str, str], TransferReceipt]] = None,
+    ) -> TransferReceipt:
+        """Upload a file with optional safe fallback and server-side landing verification."""
+        try:
+            receipt = cls.upload_file_path_detailed(
+                runtime_url,
+                proxy_token,
+                local_path,
+                remote_path,
+                create_parents=create_parents,
+                chunk_size=chunk_size,
+                timeout=timeout,
+            )
+        except Exception as e:
+            if fallback_uploader is not None and cls._is_fallback_eligible_upload_error(e):
+                receipt = fallback_uploader(local_path, remote_path)
+            else:
+                raise
+
+        if verify_landing and not receipt.md5_verified:
+            return cls.verify_upload_landing(
+                receipt,
+                remote_stat_fn=remote_stat_fn,
+                runtime_url=runtime_url,
+                proxy_token=proxy_token,
+                timeout=timeout,
+            )
+        return receipt
 
     @staticmethod
     def _get_response_header(resp: Any, name: str) -> Optional[str]:

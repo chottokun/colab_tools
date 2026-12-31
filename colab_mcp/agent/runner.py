@@ -5,7 +5,9 @@ eligibility checks, auto-provisioning (CPU/GPU/TPU), automatic proxy token
 refresh, context-optimized code execution, and safe teardown for AI agents.
 """
 
+import base64
 import datetime
+import hashlib
 import http.client
 import inspect
 import json
@@ -22,11 +24,12 @@ from .._http import HTTPStatusError, classify_url_error_phase
 from ..config import ColabConfig
 from ..errors import (
     AccountRestrictedError,
+    ChecksumMismatchError,
     FailurePhase,
     TransportError,
     is_account_restriction_error,
 )
-from ..jupyter_proxy import JupyterProxy
+from ..jupyter_proxy import JupyterProxy, TransferReceipt
 from ..mcp_client import ColabMCPClient, extract_tool_payload
 from ..state import CircuitBreakerStore
 from .context import ContextOptimizer
@@ -48,6 +51,10 @@ class ColabAgentHarness:
         }
     )
     _HW_PROBE_PREFIX = "__COLAB_HW_PROBE__:"
+    _UPLOAD_VERIFY_PREFIX = "__COLAB_UPLOAD_VERIFY__:"
+    _B64_CHUNK_PREFIX = "__COLAB_B64_CHUNK__:"
+    _B64_PROMOTE_PREFIX = "__COLAB_B64_PROMOTE__:"
+    DEFAULT_BASE64_CHUNK_BYTES = 512 * 1024
     # 関数スコープに閉じ実行後に削除することで、カーネルのグローバル名前空間を汚さない
     _HARDWARE_PROBE_CODE = """
 def __colab_hw_probe():
@@ -989,7 +996,10 @@ del __colab_hw_probe
             return formatted
 
     def _transfer_with_token_retry(self, transfer_fn) -> Any:
-        """プロキシトークンの期限切れ（HTTP 401/403）時に 1 回だけトークン更新して再試行する。"""
+        """プロキシトークンの期限切れ（HTTP 401/403）時に 1 回だけトークン更新して再試行する。
+
+        ``response_partial`` やアカウント制限エラー時は再試行せず即時送出する。
+        """
         for attempt in range(2):
             conn = self._get_connection_info(force_refresh=(attempt > 0))
             if not conn.get("url") or not conn.get("token"):
@@ -997,10 +1007,260 @@ del __colab_hw_probe
             try:
                 return transfer_fn(conn["url"], conn["token"])
             except RuntimeError as e:
+                if is_account_restriction_error(e):
+                    raise
+                if isinstance(e, TransportError) and e.phase == "response_partial":
+                    raise
                 msg = str(e)
                 if attempt == 0 and ("HTTP 401" in msg or "HTTP 403" in msg):
                     continue
                 raise
+
+    @staticmethod
+    def _to_vm_abs_path(remote_path: str) -> str:
+        """Convert a Contents API relative path (e.g. ``content/a.bin``) to VM absolute path."""
+        return "/" + remote_path.lstrip("/")
+
+    @staticmethod
+    def _parse_prefixed_json(output: str, prefix: str) -> Optional[Dict[str, Any]]:
+        for line in reversed(output.splitlines()):
+            if line.startswith(prefix):
+                try:
+                    data = json.loads(line[len(prefix) :])
+                except ValueError:
+                    return None
+                if isinstance(data, dict):
+                    return data
+                return None
+        return None
+
+    def verify_remote_file(self, remote_path: str) -> Dict[str, Any]:
+        """Measure remote file existence, byte size, and MD5 checksum on the Colab VM."""
+        abs_path = self._to_vm_abs_path(remote_path)
+        probe_code = (
+            "def __colab_upload_verify():\n"
+            "    import hashlib, json, os\n"
+            f"    target = {abs_path!r}\n"
+            "    if not os.path.isfile(target):\n"
+            f"        print({self._UPLOAD_VERIFY_PREFIX!r} + json.dumps({{'exists': False, 'bytes': 0, 'md5': None}}))\n"
+            "        return\n"
+            "    hasher = hashlib.md5(usedforsecurity=False)\n"
+            "    total = 0\n"
+            "    with open(target, 'rb') as f:\n"
+            "        while True:\n"
+            "            buf = f.read(1024 * 1024)\n"
+            "            if not buf:\n"
+            "                break\n"
+            "            hasher.update(buf)\n"
+            "            total += len(buf)\n"
+            f"    print({self._UPLOAD_VERIFY_PREFIX!r} + json.dumps({{'exists': True, 'bytes': total, 'md5': hasher.hexdigest()}}))\n"
+            "__colab_upload_verify()\n"
+            "del __colab_upload_verify\n"
+        )
+        res = self.execute(probe_code, idempotent=True)
+        if res.get("status") != "SUCCESS":
+            raise RuntimeError(
+                f"Remote file verification probe failed for '{remote_path}': "
+                f"{res.get('error') or res}"
+            )
+        stdout = res.get("stdout") or res.get("output") or ""
+        payload = self._parse_prefixed_json(stdout, self._UPLOAD_VERIFY_PREFIX)
+        if payload is None:
+            raise RuntimeError(
+                f"Remote file verification output could not be parsed for '{remote_path}': "
+                f"{stdout[:200]}"
+            )
+        return {
+            "exists": bool(payload.get("exists", False)),
+            "bytes": int(payload.get("bytes", 0)),
+            "md5": payload.get("md5"),
+        }
+
+    def upload_file_via_base64_chunks(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        chunk_size: int = DEFAULT_BASE64_CHUNK_BYTES,
+    ) -> TransferReceipt:
+        """Upload a local file via staged base64 append chunks, verify MD5, and promote atomically."""
+        if isinstance(chunk_size, bool) or int(chunk_size) <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        effective_chunk_size = int(chunk_size)
+        validated_local = self._validate_local_path(local_path)
+        total_len = os.path.getsize(validated_local)
+        abs_remote = self._to_vm_abs_path(remote_path)
+        staging_abs = f"{abs_remote}.colab_upload_{uuid.uuid4().hex[:8]}.tmp"
+
+        hasher = hashlib.md5(usedforsecurity=False)
+        offset = 0
+
+        def _send_chunk(piece: bytes, expected_offset: int) -> None:
+            b64 = base64.b64encode(piece).decode("ascii")
+            chunk_code = (
+                "def __colab_b64_append():\n"
+                "    import base64, json, os\n"
+                f"    staging = {staging_abs!r}\n"
+                f"    expected_offset = {expected_offset!r}\n"
+                "    parent = os.path.dirname(staging)\n"
+                "    if parent:\n"
+                "        os.makedirs(parent, exist_ok=True)\n"
+                "    if expected_offset == 0:\n"
+                "        mode = 'wb'\n"
+                "    else:\n"
+                "        cur_size = os.path.getsize(staging) if os.path.isfile(staging) else -1\n"
+                "        if cur_size != expected_offset:\n"
+                "            raise RuntimeError(f'Staging size mismatch: expected {expected_offset}, got {cur_size}')\n"
+                "        mode = 'ab'\n"
+                f"    data = base64.b64decode({b64!r})\n"
+                "    with open(staging, mode) as f:\n"
+                "        f.write(data)\n"
+                "        f.flush()\n"
+                "        os.fsync(f.fileno())\n"
+                "    total_bytes = os.path.getsize(staging)\n"
+                f"    print({self._B64_CHUNK_PREFIX!r} + json.dumps({{'total_bytes': total_bytes}}))\n"
+                "__colab_b64_append()\n"
+                "del __colab_b64_append\n"
+            )
+            exec_res = self.execute(chunk_code, idempotent=False)
+            status = exec_res.get("status")
+            err_info = exec_res.get("error") or {}
+            if isinstance(err_info, dict) and err_info.get("account_restricted"):
+                raise AccountRestrictedError(
+                    str(err_info.get("value") or err_info),
+                    circuit_open=bool(err_info.get("circuit_open", self._circuit_open)),
+                    reason="account_restricted",
+                )
+            if status == "UNKNOWN" or exec_res.get("failure_phase") == "response_partial":
+                raise TransportError(
+                    f"Ambiguous chunk upload at offset {expected_offset} for '{remote_path}'; "
+                    "aborting without retry or promotion.",
+                    phase="response_partial",
+                    received_bytes=expected_offset,
+                    expected_bytes=total_len,
+                )
+            if status != "SUCCESS":
+                raise TransportError(
+                    f"Base64 chunk upload failed at offset {expected_offset} for '{remote_path}': "
+                    f"{err_info or exec_res}",
+                    phase=exec_res.get("failure_phase") or "server_error",
+                    received_bytes=expected_offset,
+                    expected_bytes=total_len,
+                )
+            stdout = exec_res.get("stdout") or exec_res.get("output") or ""
+            payload = self._parse_prefixed_json(stdout, self._B64_CHUNK_PREFIX)
+            if payload is None or int(payload.get("total_bytes", -1)) != expected_offset + len(piece):
+                raise TransportError(
+                    f"Base64 chunk verification failed at offset {expected_offset} for '{remote_path}'",
+                    phase="response_partial",
+                    received_bytes=expected_offset,
+                    expected_bytes=total_len,
+                )
+
+        with open(validated_local, "rb") as f:
+            if total_len == 0:
+                _send_chunk(b"", 0)
+            else:
+                while True:
+                    piece = f.read(effective_chunk_size)
+                    if not piece:
+                        break
+                    hasher.update(piece)
+                    _send_chunk(piece, offset)
+                    offset += len(piece)
+
+        local_md5 = hasher.hexdigest()
+        stat = self.verify_remote_file(staging_abs)
+        if not stat.get("exists"):
+            raise TransportError(
+                f"Staged upload file missing before promotion: '{staging_abs}'",
+                phase="response_partial",
+                received_bytes=0,
+                expected_bytes=total_len,
+            )
+        remote_bytes = int(stat.get("bytes", 0))
+        if remote_bytes != total_len:
+            raise TransportError(
+                f"Staged upload byte count mismatch for '{remote_path}': "
+                f"remote has {remote_bytes} bytes, expected {total_len} bytes",
+                phase="response_partial",
+                partial_bytes=remote_bytes,
+                received_bytes=remote_bytes,
+                expected_bytes=total_len,
+            )
+        remote_md5 = str(stat.get("md5") or "").lower()
+        if not remote_md5 or remote_md5 != local_md5:
+            raise ChecksumMismatchError(
+                f"Staged upload MD5 mismatch for '{remote_path}': "
+                f"expected {local_md5}, got {remote_md5 or '<missing>'}",
+                expected_md5=local_md5,
+                actual_md5=remote_md5,
+                bytes_received=remote_bytes,
+            )
+
+        promote_code = (
+            "def __colab_b64_promote():\n"
+            "    import json, os\n"
+            f"    os.replace({staging_abs!r}, {abs_remote!r})\n"
+            f"    print({self._B64_PROMOTE_PREFIX!r} + json.dumps({{'promoted': True}}))\n"
+            "__colab_b64_promote()\n"
+            "del __colab_b64_promote\n"
+        )
+        promote_res = self.execute(promote_code, idempotent=False)
+        if promote_res.get("status") != "SUCCESS":
+            raise TransportError(
+                f"Failed to promote verified staging file '{staging_abs}' -> '{abs_remote}': "
+                f"{promote_res.get('error') or promote_res}",
+                phase="response_partial",
+                received_bytes=total_len,
+                expected_bytes=total_len,
+            )
+
+        return TransferReceipt(
+            remote_path=remote_path,
+            local_path=validated_local,
+            bytes=total_len,
+            md5=local_md5,
+            expected_md5=local_md5,
+            md5_verified=True,
+            byte_range=None,
+            content_length=total_len,
+        )
+
+    def upload_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        verify_landing: bool = True,
+        allow_base64_fallback: bool = False,
+        chunk_size: int = JupyterProxy.DEFAULT_CHUNK_SIZE_BYTES,
+        base64_chunk_size: int = DEFAULT_BASE64_CHUNK_BYTES,
+    ) -> TransferReceipt:
+        """Upload a file to the active runtime with optional landing verification and base64 fallback."""
+        validated_local = self._validate_local_path(local_path)
+        fallback_fn = (
+            (
+                lambda lp, rp: self.upload_file_via_base64_chunks(
+                    lp, rp, chunk_size=base64_chunk_size
+                )
+            )
+            if allow_base64_fallback
+            else None
+        )
+        return self._transfer_with_token_retry(
+            lambda url, tok: JupyterProxy.upload_file_path_verified(
+                url,
+                tok,
+                validated_local,
+                remote_path,
+                chunk_size=chunk_size,
+                timeout=self.timeout,
+                verify_landing=verify_landing,
+                remote_stat_fn=self.verify_remote_file if verify_landing else None,
+                fallback_uploader=fallback_fn,
+            )
+        )
 
     def sync_and_run(
         self,
@@ -1011,6 +1271,8 @@ del __colab_hw_probe
         shape: Optional[str] = None,
         accelerators: Optional[Sequence[str]] = None,
         min_vram_gb: Optional[float] = None,
+        verify_uploads: bool = False,
+        allow_upload_fallback: bool = False,
     ) -> Dict[str, Any]:
         """End-to-end agent task: upload dependencies, run code, and retrieve outputs.
 
@@ -1022,6 +1284,8 @@ del __colab_hw_probe
             shape: Optional RAM shape override (SHAPE_STANDARD / SHAPE_HIGHMEM)
             accelerators: Optional prioritized list of fallback accelerators
             min_vram_gb: Optional minimum GPU VRAM (nvidia-smi actual GiB)
+            verify_uploads: When True, verify server-side existence/size/MD5 after upload
+            allow_upload_fallback: When True, allow chunked base64 append fallback on eligible PUT failures
         """
         validated_uploads: Dict[str, str] = {}
         if upload_files:
@@ -1049,13 +1313,16 @@ del __colab_hw_probe
             self.ensure_runtime()
 
         # 1. ストリーミング形式でローカルファイルをアップロード
+        upload_receipts: List[Dict[str, Any]] = []
         if validated_uploads:
             for local_p, remote_p in validated_uploads.items():
-                self._transfer_with_token_retry(
-                    lambda url, tok, lp=local_p, rp=remote_p: JupyterProxy.upload_file_path(
-                        url, tok, lp, rp, timeout=self.timeout
-                    )
+                receipt = self.upload_file(
+                    local_p,
+                    remote_p,
+                    verify_landing=verify_uploads,
+                    allow_base64_fallback=allow_upload_fallback,
                 )
+                upload_receipts.append(asdict(receipt))
 
         # 2. Execute code
         exec_result = self.execute(code)
@@ -1071,6 +1338,8 @@ del __colab_hw_probe
                 )
                 download_receipts.append(asdict(receipt))
 
+        if upload_receipts:
+            exec_result["uploads"] = upload_receipts
         exec_result["downloads"] = download_receipts
         return exec_result
 
